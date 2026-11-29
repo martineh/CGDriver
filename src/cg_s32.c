@@ -24,12 +24,13 @@
 void cg_s32(int m, const int *rows, const int *cols, const float *values,
             const float *M, const float *b, const float *xi,
             int max_iter, double tol_res, const char *conv_criterion,
-            float *x, cg_stats_t *stats)
+            float *x, cg_stats_t *stats, cg_memspace_t *memspace)
 {
-  float *r = xmalloc((size_t) m * sizeof(float));
-  float *u = xmalloc((size_t) m * sizeof(float));
-  float *p = xmalloc((size_t) m * sizeof(float));
-  float *s = xmalloc((size_t) m * sizeof(float));
+  float *r = (float *)memspace->r;
+  float *u = (float *)memspace->u; 
+  float *p = (float *)memspace->p; 
+  float *s = (float *)memspace->s; 
+
   float rho, rho_prev, pAp, alpha, beta, res0, rnrm;
 
   copy_fp32(m, xi, x);                              /* x    = double(xi);                      */
@@ -71,5 +72,4 @@ void cg_s32(int m, const int *rows, const int *cols, const float *values,
   copy_fp32(m, b, r);  axpy_s32(m, -1.0f, s, r);
   stats->residual = nrm2_s32(m, r);
 
-  free(r);  free(u);  free(p);  free(s);
 }
