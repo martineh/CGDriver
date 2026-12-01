@@ -17,13 +17,12 @@
 void cg_p32(int m, const int *rows, const int *cols, const double *values,
             const double *M, const double *b, const double *xi,
             int max_iter, double tol_res, const char *conv_criterion,
-            double *x, cg_stats_t *stats, cg_memspace_t *memspace)
+            double *x, cg_stats_t *stats)
 {
-  double *r = (double *)memspace->r;
-  double *u = (double *)memspace->u; 
-  double *s = (double *)memspace->s; 
-  float  *p = (float *)memspace->p; 
-
+  double *r = xmalloc((size_t) m * sizeof(double));
+  double *u = xmalloc((size_t) m * sizeof(double));
+  double *s = xmalloc((size_t) m * sizeof(double));
+  float  *p = xmalloc((size_t) m * sizeof(float));    /* p is stored in FP32 */
   double rho, rho_prev, pAp, alpha, beta, res0, rnrm;
 
   copy(m, xi, x);                                   /* x    = xi;                              */
@@ -65,4 +64,5 @@ void cg_p32(int m, const int *rows, const int *cols, const double *values,
   copy(m, b, r);  axpy(m, -1.0, s, r);
   stats->residual = nrm2(m, r);
 
+  free(r);  free(u);  free(s);  free(p);
 }

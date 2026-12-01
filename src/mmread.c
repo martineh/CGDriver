@@ -195,10 +195,9 @@ int mmread(const char *filename, Problem_t *Problem)
   fclose(f);
 
   /* Problem.A = sparse(I, J, V, m, n) */
-  if (coo2csr(m, n, cnt, I, J, V, &Problem->A) != 0) {
+  if (coo2csr_own(m, n, cnt, I, J, V, &Problem->A) != 0) {
     free(I);  free(J);  free(V);
     return -1;
   }
-  free(I);  free(J);  free(V);
   return 0;
 }

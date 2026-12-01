@@ -21,6 +21,14 @@
  *   _s32       FP32 data, FP64 arithmetic, each result rounded to FP32 once
  *              (cg_s32).  The product of two floats is exact in double, so
  *              in dot_s32 and spmv_s32 only the sums are rounded, in FP64.
+ *   _p16       FP32 data and arithmetic, the vector p stored in BF16
+ *              (cg_p16; Octave: p = bf16_to_single(single_to_bf16(...)))
+ *   _p16d      FP64 data and arithmetic, the vector p stored in BF16
+ *              (cg_fp64_p16; Octave: p = double(bf16_to_single(
+ *              double_to_bf16(...)))), FP64 -> BF16 rounded once
+ *   _bf16      every vector stored in BF16, FP32 arithmetic, each vector
+ *              result rounded to BF16 once (cg_bf16; Octave: the same
+ *              single operations, then bf16_to_single(single_to_bf16(...)))
  *
  * Notes on rounding (to reproduce Octave closely):
  *   - Every operation is rounded in the working precision of the routine;
@@ -233,4 +241,132 @@ void to_double_ref(int n, const float *x32, double *x)
 {
   int i;
   for (i = 0; i < n; i++) x[i] = (double) x32[i];    /* exact */
+}
+
+/* ------------------------------------------------- p16: p stored in BF16 -- */
+
+/* x16 = single_to_bf16(x): round to nearest, ties to even */
+void to_bf16_ref(int n, const float *x, uint16_t *x16)
+{
+  int i;
+  for (i = 0; i < n; i++) x16[i] = float_to_bf16(x[i]);
+}
+
+/* y = y + alpha*x, x in BF16 (x = x + alpha*p in cg_p16) */
+void axpy_p16_ref(int n, float alpha, const uint16_t *x, float *y)
+{
+  int i;
+  for (i = 0; i < n; i++) y[i] = y[i] + alpha * bf16_to_float(x[i]);
+}
+
+/* y = single_to_bf16(x + alpha*y), y in BF16, computed in FP32
+ * (p = bf16_to_single(single_to_bf16(u + beta*p)) in cg_p16) */
+void aypx_p16_ref(int n, float alpha, const float *x, uint16_t *y)
+{
+  int i;
+  for (i = 0; i < n; i++) y[i] = float_to_bf16(x[i] + alpha * bf16_to_float(y[i]));
+}
+
+/* x'*y, x in BF16, sum in FP32 in index order (pAp = p'*s in cg_p16) */
+float dot_p16_ref(int n, const uint16_t *x, const float *y)
+{
+  int   i;
+  float s = 0.0f;
+  for (i = 0; i < n; i++) s += bf16_to_float(x[i]) * y[i];
+  return s;
+}
+
+/* ----------------------- bf16: vectors in BF16, FP32 arithmetic (cg_bf16) -- */
+
+/* y = x (bit patterns) */
+void copy_bf16_ref(int n, const uint16_t *x, uint16_t *y)
+{
+  int i;
+  for (i = 0; i < n; i++) y[i] = x[i];
+}
+
+/* y = bf16(y + alpha*x)  (x = x + alpha*p, r = r - alpha*s in cg_bf16) */
+void axpy_bf16_ref(int n, float alpha, const uint16_t *x, uint16_t *y)
+{
+  int i;
+  for (i = 0; i < n; i++)
+    y[i] = float_to_bf16(bf16_to_float(y[i]) + alpha * bf16_to_float(x[i]));
+}
+
+/* y = bf16(x + alpha*y)  (p = u + beta*p in cg_bf16) */
+void aypx_bf16_ref(int n, float alpha, const uint16_t *x, uint16_t *y)
+{
+  int i;
+  for (i = 0; i < n; i++)
+    y[i] = float_to_bf16(bf16_to_float(x[i]) + alpha * bf16_to_float(y[i]));
+}
+
+/* x'*y, summed in FP32 in index order (each product is exact in FP32) */
+float dot_bf16_ref(int n, const uint16_t *x, const uint16_t *y)
+{
+  int   i;
+  float s = 0.0f;
+  for (i = 0; i < n; i++) s += bf16_to_float(x[i]) * bf16_to_float(y[i]);
+  return s;
+}
+
+/* norm(x) of a BF16 vector, in FP32: the scaled accumulation of nrm2_fp32 */
+float nrm2_bf16_ref(int n, const uint16_t *x)
+{
+  int   i;
+  float scl = 0.0f, sum = 1.0f, t, q;
+
+  for (i = 0; i < n; i++) {
+    t = fabsf(bf16_to_float(x[i]));
+    if (scl == t) {
+      sum += 1.0f;
+    } else if (scl < t) {
+      q   = scl / t;
+      sum = sum * (q * q) + 1.0f;
+      scl = t;
+    } else if (t != 0.0f) {
+      q   = t / scl;
+      sum += q * q;
+    }
+  }
+  return scl * sqrtf(sum);
+}
+
+/* z = bf16(x.*y)  (u = M.*r in cg_bf16; the product is exact in FP32) */
+void vmul_bf16_ref(int n, const uint16_t *x, const uint16_t *y, uint16_t *z)
+{
+  int i;
+  for (i = 0; i < n; i++) z[i] = float_to_bf16(bf16_to_float(x[i]) * bf16_to_float(y[i]));
+}
+
+/* --------------- p16d: FP64 arithmetic, p stored in BF16 (cg_fp64_p16) -- */
+
+/* x16 = double_to_bf16(x): one rounding from FP64 to BF16 */
+void to_bf16d_ref(int n, const double *x, uint16_t *x16)
+{
+  int i;
+  for (i = 0; i < n; i++) x16[i] = double_to_bf16(x[i]);
+}
+
+/* y = y + alpha*x, x in BF16 (x = x + alpha*p; also x + rnrm*y in MPIR) */
+void axpy_p16d_ref(int n, double alpha, const uint16_t *x, double *y)
+{
+  int i;
+  for (i = 0; i < n; i++) y[i] = y[i] + alpha * (double) bf16_to_float(x[i]);
+}
+
+/* y = double_to_bf16(x + alpha*y), y in BF16, computed in FP64 */
+void aypx_p16d_ref(int n, double alpha, const double *x, uint16_t *y)
+{
+  int i;
+  for (i = 0; i < n; i++) y[i] = double_to_bf16(x[i] + alpha * (double) bf16_to_float(y[i]));
+}
+
+/* x'*y, x in BF16, in FP64 in index order */
+double dot_p16d_ref(int n, const uint16_t *x, const double *y)
+{
+  int    i;
+  double s = 0.0;
+  for (i = 0; i < n; i++) s += (double) bf16_to_float(x[i]) * y[i];
+  return s;
 }

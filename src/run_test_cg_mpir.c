@@ -25,8 +25,6 @@ void run_test_cg_mpir(int mat_id, const sparse_t *A, const double *M,
   double *b    = xmalloc((size_t) m * sizeof(double));
   double *x    = xmalloc((size_t) m * sizeof(double));
   double *t    = xmalloc((size_t) m * sizeof(double));
-  
-  cg_memspace_t *memspace = new_memspace(m);
 
   double *tim  = xmalloc((size_t) bench.reps * sizeof(double));
   int     rep;
@@ -49,7 +47,7 @@ void run_test_cg_mpir(int mat_id, const sparse_t *A, const double *M,
     for (i = 0; i < m; i++) x[i] = 0.0;           /* x0   = zeros(m, 1);          */
     t0 = wtime();
     cg_mpir(m, rows, cols, values, M, b, x, max_iter_outer, tol_res_outer,
-            max_iter_inner, tol_res_inner, "", &stats, memspace);
+            max_iter_inner, tol_res_inner, "", &stats);
     tim[rep] = wtime() - t0;
   }
 
@@ -78,5 +76,5 @@ void run_test_cg_mpir(int mat_id, const sparse_t *A, const double *M,
                          relerr, relresid, stats.breakdown, cost);
 
   free(stats.inner_iter);
-  free(xact);  free(b);  free(x);  free(t);  free(tim); free_memspace(memspace);
+  free(xact);  free(b);  free(x);  free(t);  free(tim);
 }

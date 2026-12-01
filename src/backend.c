@@ -7,13 +7,21 @@
  *
  *   ref   reference kernels (kernels.c, spmv.c), always present
  *   rvv   RVV 1.0 intrinsics (kernels_rvv.c, spmv_rvv.c)     -DHAVE_RVV
- *   hwy   Google Highway     (kernels_hwy.cc, spmv_hwy.cc)   -DHAVE_HWY
+ *   neon  NEON intrinsics    (kernels_neon.c, spmv_neon.c)   AArch64 only
+ *   avx2  AVX2 intrinsics    (kernels_avx2.c, spmv_avx2.c)   x86-64 with
+ *                            AVX2 and FMA (also built with SIMD = AVX512)
+ *   avx512 AVX-512 intrinsics (kernels_avx512.c, spmv_avx512.c) x86-64
+ *                            with AVX-512F/BW/DQ/VL
+ *   hwy   Google Highway     (kernels_hwy.c, spmv_hwy.c)     -DGO_HIGHWAY
  *
- * The list CG_KERNELS below is the single place where kernels are named:
- * it builds the table of each backend (name##_ref, name##_rvv, ...), the
- * dispatch functions and the fallback to ref for a backend that sets a
- * kernel to NULL.  To add a kernel: add one line to the list and write
- * name_ref (and name_rvv / name_hwy if they exist).
+ * The lists CG_KERNELS_BASE and CG_KERNELS_BF16 below are the single place
+ * where kernels are named: they build the table of each backend (name##_ref,
+ * name##_rvv, ...), the dispatch functions and the fallback to ref for a
+ * backend that sets a kernel to NULL.  CG_KERNELS_BF16 holds the kernels of
+ * CG-FP32-p16, CG-FP64-p16, CG-adaptive, CG-MP-FP32+16 and CG-MP-FP64+16;
+ * every backend has them.  To add a kernel: add one
+ * line to a list and write name_ref (and the other backends' versions if
+ * they exist).
  */
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +29,7 @@
 #include "cg_tests.h"
 
 /*  X(return type, kernel name, parameters, arguments) */
-#define CG_KERNELS(X)                                                                     \
+#define CG_KERNELS_BASE(X)                                                                \
   X(void,   copy,      (int n, const double *x, double *y),               (n, x, y))        \
   X(void,   axpy,      (int n, double alpha, const double *x, double *y), (n, alpha, x, y)) \
   X(void,   aypx,      (int n, double alpha, const double *x, double *y), (n, alpha, x, y)) \
@@ -53,10 +61,38 @@
   X(void,   spmv_s32,  (int m, const int *rows, const int *cols, const float *values,       \
                         const float *x, float *y),               (m, rows, cols, values, x, y))
 
+/* Kernels of CG-FP32-p16 (BF16 p), CG-adaptive (split matrix), cg_bf16
+ * (matrix and vectors in BF16, the inner solver of CG-MP-FP32+16 and
+ * CG-MP-FP64+16) and CG-FP64-p16 (FP64 with a BF16 p) */
+#define CG_KERNELS_BF16(X)                                                                \
+  X(void,   to_bf16,   (int n, const float *x, uint16_t *x16),            (n, x, x16))      \
+  X(void,   axpy_p16,  (int n, float alpha, const uint16_t *x, float *y), (n, alpha, x, y)) \
+  X(void,   aypx_p16,  (int n, float alpha, const float *x, uint16_t *y), (n, alpha, x, y)) \
+  X(float,  dot_p16,   (int n, const uint16_t *x, const float *y),        (n, x, y))        \
+  X(void,   spmv_p16,  (int m, const int *rows, const int *cols, const float *values,       \
+                        const uint16_t *x, float *y),            (m, rows, cols, values, x, y)) \
+  X(void,   spmv_adaptive, (const adaptive_t *S, const double *x, double *y), (S, x, y)) \
+  X(void,   copy_bf16, (int n, const uint16_t *x, uint16_t *y),           (n, x, y))        \
+  X(void,   axpy_bf16, (int n, float alpha, const uint16_t *x, uint16_t *y), (n, alpha, x, y)) \
+  X(void,   aypx_bf16, (int n, float alpha, const uint16_t *x, uint16_t *y), (n, alpha, x, y)) \
+  X(float,  dot_bf16,  (int n, const uint16_t *x, const uint16_t *y),     (n, x, y))        \
+  X(float,  nrm2_bf16, (int n, const uint16_t *x),                        (n, x))           \
+  X(void,   vmul_bf16, (int n, const uint16_t *x, const uint16_t *y, uint16_t *z), (n, x, y, z)) \
+  X(void,   spmv_bf16, (int m, const int *rows, const int *cols, const uint16_t *values,    \
+                        const uint16_t *x, uint16_t *y),         (m, rows, cols, values, x, y)) \
+  X(void,   to_bf16d,  (int n, const double *x, uint16_t *x16),           (n, x, x16))      \
+  X(void,   axpy_p16d, (int n, double alpha, const uint16_t *x, double *y), (n, alpha, x, y)) \
+  X(void,   aypx_p16d, (int n, double alpha, const double *x, uint16_t *y), (n, alpha, x, y)) \
+  X(double, dot_p16d,  (int n, const uint16_t *x, const double *y),       (n, x, y))        \
+  X(void,   spmv_p16d, (int m, const int *rows, const int *cols, const double *values,      \
+                        const uint16_t *x, double *y),           (m, rows, cols, values, x, y))
+
+#define CG_KERNELS(X) CG_KERNELS_BASE(X) CG_KERNELS_BF16(X)
+
 /* One function pointer per kernel */
 #define FIELD(ret, k, params, args) ret (*k) params;
 typedef struct {
-  const char *label;                 /* "ref", "rvv", "hwy" */
+  const char *label;                 /* "ref", "rvv", "neon", "avx2", "avx512", "hwy" */
   CG_KERNELS(FIELD)
 } backend_t;
 
@@ -64,6 +100,7 @@ typedef struct {
 #define CAT_(a, b) a##b
 #define CAT(a, b)  CAT_(a, b)
 #define ENTRY(ret, k, params, args) CAT(k, SUFFIX),
+#define NO_ENTRY(ret, k, params, args) NULL,          /* use ref's */
 
 static const backend_t backends[] = {
 #define SUFFIX _ref
@@ -72,6 +109,21 @@ static const backend_t backends[] = {
 #if defined(__riscv_vector)
 #define SUFFIX _rvv
   { "rvv", CG_KERNELS(ENTRY) },
+#undef SUFFIX
+#endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#define SUFFIX _neon
+  { "neon", CG_KERNELS(ENTRY) },
+#undef SUFFIX
+#endif
+#if defined(__AVX2__) && defined(__FMA__)
+#define SUFFIX _avx2
+  { "avx2", CG_KERNELS(ENTRY) },
+#undef SUFFIX
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+#define SUFFIX _avx512
+  { "avx512", CG_KERNELS(ENTRY) },
 #undef SUFFIX
 #endif
 #ifdef GO_HIGHWAY
@@ -107,6 +159,8 @@ int backend_select(const char *name)
 
 const char *backend_active(void) { return active.label; }
 
+int backend_spmv_adaptive_is_ref(void) { return active.spmv_adaptive == spmv_adaptive_ref; }
+
 /* Space-separated list of the backends compiled in */
 const char *backend_list(void)
 {
@@ -134,8 +188,8 @@ void backend_describe(FILE *f)
     } else nown++;
     CG_KERNELS(COUNT)
 #undef COUNT
-    if (nref == 0) fprintf(f, "  %-4s all %d kernels\n", b->label, nown);
-    else fprintf(f, "  %-4s %d kernels, from ref:%s\n", b->label, nown, fallback);
+    if (nref == 0) fprintf(f, "  %-6s all %d kernels\n", b->label, nown);
+    else fprintf(f, "  %-6s %d kernels, from ref:%s\n", b->label, nown, fallback);
   }
 }
 

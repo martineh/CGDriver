@@ -33,12 +33,9 @@ double run_test_cg_ref(int mat_id, const sparse_t *A, const double *M,
   double *t    = xmalloc((size_t) m * sizeof(double));
   double *tim  = xmalloc((size_t) bench.reps * sizeof(double));
 
-  cg_memspace_t *memspace = new_memspace(m);
-
   for (i = 0; i < m; i++) xact[i] = 1.0 / sqrt((double) m);  /* xact = ones(m, 1) / sqrt(m); */
   spmv_ref(m, A->rows, A->cols, A->values, xact, b);         /* b    = A * xact;             */
   for (i = 0; i < m; i++) x0[i] = 0.0;                       /* x0   = zeros(m, 1);          */
-  
 
   /*
    * CG method
@@ -49,9 +46,8 @@ double run_test_cg_ref(int mat_id, const sparse_t *A, const double *M,
   long long     nnzA   = A->nnz;                  /* nnzA = numel(values);           */
   const int     bval   = 8;
 
-  
   TIMED(tim, bench.reps,
-        cg(m, rows, cols, values, M, b, x0, max_iter, tol_res, "", x, &stats, memspace));
+        cg(m, rows, cols, values, M, b, x0, max_iter, tol_res, "", x, &stats));
 
   /* bytes of the whole FP64 solve */
   cost_ref = (stats.iter + 1) * spmv_bytes(m, 1, &nnzA, &bval, 8, 8, xpn);
@@ -70,6 +66,6 @@ double run_test_cg_ref(int mat_id, const sparse_t *A, const double *M,
     disp_results_cg(" CG-FP64:      ", mat_id, stats.iter, relerr, relresid,
                     stats.breakdown, cost);
 
-  free(xact);  free(b);  free(x0);  free(x);  free(t);  free(tim); free_memspace(memspace);
+  free(xact);  free(b);  free(x0);  free(x);  free(t);  free(tim);
   return cost_ref;
 }

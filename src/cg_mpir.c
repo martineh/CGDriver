@@ -17,7 +17,7 @@
 void cg_mpir(int m, const int *rows, const int *cols, const double *values,
              const double *M, const double *b, double *x,
              int max_outer, double tol_outer, int max_inner, double tol_inner,
-             const char *conv_criterion, cg_mpir_stats_t *stats, cg_memspace_t *memspace)
+             const char *conv_criterion, cg_mpir_stats_t *stats)
 {
   int        i, k, nnz = rows[m];
   int       *inner_iter;
@@ -67,7 +67,7 @@ void cg_mpir(int m, const int *rows, const int *cols, const double *values,
 
     /* Solve A32*y32 = r32 using FP32 PCG */
     cg_fp32(m, rows, cols, values32, M32, r32, y032,
-            max_inner, tol_inner, conv_criterion, y32, &inner_stats, memspace);
+            max_inner, tol_inner, conv_criterion, y32, &inner_stats);
     inner_iter[k - 1] = inner_stats.iter;           /* inner_iter(k) = inner_stats.iter; */
 
     /* Record a breakdown in the inner solve (reported by the display routine) */

@@ -42,7 +42,7 @@ void sparse_free(sparse_t *A)
  * bucketed by column (CSC) and then scattered into rows column by column.
  * Cost O(nz + m + n), no comparison sort.
  */
-int coo2csr(int m, int n, long long nz,
+static int coo2csr_impl(int m, int n, long long nz, int own,
             const int *I, const int *J, const double *V, sparse_t *A)
 {
   long long k;
@@ -81,6 +81,9 @@ int coo2csr(int m, int n, long long nz,
     }
     free(next);
   }
+
+  /* The triplets are not needed any more: free them now if they are ours */
+  if (own) { free((void *) I);  free((void *) J);  free((void *) V); }
 
   /* 2. Scatter columns, in increasing order, into rows (CSR) */
   int    *rows   = xmalloc((size_t)(m + 1) * sizeof(int));
@@ -142,4 +145,20 @@ void diag(const sparse_t *A, double *d)
       if (A->cols[k] == i) { d[i] = A->values[k]; break; }
     }
   }
+}
+
+/* coo2csr: the triplets stay with the caller */
+int coo2csr(int m, int n, long long nz,
+            const int *I, const int *J, const double *V, sparse_t *A)
+{
+  return coo2csr_impl(m, n, nz, 0, I, J, V, A);
+}
+
+/* coo2csr_own: the same, but I, J and V are freed as soon as they are no
+ * longer needed (on success; on failure they are left to the caller).  It
+ * lowers the peak memory of reading a matrix from about 40 to about 28
+ * bytes per entry.                                                         */
+int coo2csr_own(int m, int n, long long nz, int *I, int *J, double *V, sparse_t *A)
+{
+  return coo2csr_impl(m, n, nz, 1, I, J, V, A);
 }

@@ -1,4 +1,3 @@
-
 # Makefile -- CG test suite.  Settings in Makefile.inc.
 #
 #   make          build/All_tests, build/check_kernels, build/probe_kernels
@@ -13,6 +12,10 @@ CC = g++
 
 ifeq ($(strip $(SIMD)), AVX2)
 CFLAGS = -mavx2 -mfma -march=haswell -maes
+else ifeq ($(strip $(SIMD)), AVX512)
+CFLAGS = -march=skylake-avx512
+else ifeq ($(strip $(SIMD)), AVX512_BF16)
+CFLAGS = -march=skylake-avx512 -mavx512bf16
 else ifeq ($(strip $(SIMD)), NEON)
 CFLAGS = -march=armv8-a
 else ifeq ($(strip $(SIMD)), RVV1_M2_256)
@@ -37,11 +40,7 @@ OBJ_DIR = build
 CFLAGS += -Wall -O3 -fopenmp -ffp-contract=off -D$(strip $(SIMD)) -I$(SRC_DIR)
 LDFLAGS = -lm -fopenmp
 
-# Programs (one main each) in the source directory
-DRIVERS = All_tests check_kernels probe_kernels
-TARGETS = $(DRIVERS:%=$(OBJ_DIR)/%)
-
-SRCS := $(filter-out $(DRIVERS:%=$(SRC_DIR)/%.c),$(wildcard $(SRC_DIR)/*.c))
+SRCS := $(wildcard $(SRC_DIR)/*.c)
 OBJS := $(SRCS:$(SRC_DIR)/%.c=$(OBJ_DIR)/%.o)
 
 ifneq ("$(strip $(GO_HIGHWAY_HOME))", "")
@@ -56,13 +55,29 @@ endif
 ifneq ($(strip $(SIMD)), RVV1_M2_256)
 BACKENDS := $(filter-out rvv,$(BACKENDS))
 endif
+ifeq ($(filter $(strip $(SIMD)),NEON SVE_128 SVE_256),)
+BACKENDS := $(filter-out neon,$(BACKENDS))
+endif
+ifeq ($(filter $(strip $(SIMD)),AVX2 AVX512 AVX512_BF16),)
+BACKENDS := $(filter-out avx2,$(BACKENDS))
+endif
+ifeq ($(filter $(strip $(SIMD)),AVX512 AVX512_BF16),)
+BACKENDS := $(filter-out avx512,$(BACKENDS))
+endif
+
+# taskset -c $(CORES) in front of the programs (empty CORES: no pinning)
+PIN = $(if $(strip $(CORES)),taskset -c $(strip $(CORES)))
+
+# Programs (one main each) in the top directory
+DRIVERS = All_tests check_kernels probe_kernels
+TARGETS = $(DRIVERS:%=$(OBJ_DIR)/%)
 
 all: $(TARGETS)
 
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
 
-$(TARGETS): $(OBJ_DIR)/%: $(SRC_DIR)/%.c $(OBJS) $(SRC_DIR)/cg_tests.h | $(OBJ_DIR)
+$(TARGETS): $(OBJ_DIR)/%: %.c $(OBJS) | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $< $(OBJS) -o $@ $(LDFLAGS)
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(SRC_DIR)/cg_tests.h Makefile.inc | $(OBJ_DIR)
@@ -72,18 +87,17 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/go_highway/%.c $(SRC_DIR)/cg_tests.h Makefile.inc | $
 	$(CC) $(CFLAGS) -c $< -o $@
 
 check: $(OBJ_DIR)/check_kernels
-	OMP_NUM_THREADS=$(THREADS) $(RUN) ./$(OBJ_DIR)/check_kernels
+	OMP_NUM_THREADS=$(THREADS) $(PIN) $(RUN) ./$(OBJ_DIR)/check_kernels
 
 probe: $(OBJ_DIR)/probe_kernels
-	OMP_NUM_THREADS=$(THREADS) $(RUN) ./$(OBJ_DIR)/probe_kernels
+	OMP_NUM_THREADS=$(THREADS) $(PIN) $(RUN) ./$(OBJ_DIR)/probe_kernels
 
 bench: $(OBJ_DIR)/All_tests
 	OMP_NUM_THREADS=$(THREADS) UFGET_DIR=$(UFGET_DIR) UFGET_URL=$(UFGET_URL) MATRIX_DIR=$(MATRIX_DIR) \
-	$(RUN) ./$(OBJ_DIR)/All_tests --backends "$(BACKENDS)" --solvers "$(SOLVERS)" \
+	$(PIN) $(RUN) ./$(OBJ_DIR)/All_tests --backends "$(BACKENDS)" --solvers "$(SOLVERS)" \
 	  --reps $(REPS) --csv $(CSV) $(MATRICES)
 
 clean:
 	rm -rf $(OBJ_DIR)/*
 
 .PHONY: all check probe bench clean
-

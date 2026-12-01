@@ -16,13 +16,12 @@
 void cg(int m, const int *rows, const int *cols, const double *values,
         const double *M, const double *b, const double *xi,
         int max_iter, double tol_res, const char *conv_criterion,
-        double *x, cg_stats_t *stats, cg_memspace_t *memspace)
+        double *x, cg_stats_t *stats)
 {
-  double *r = (double *)memspace->r;
-  double *u = (double *)memspace->u; 
-  double *p = (double *)memspace->p; 
-  double *s = (double *)memspace->s; 
-
+  double *r = xmalloc((size_t) m * sizeof(double));
+  double *u = xmalloc((size_t) m * sizeof(double));
+  double *p = xmalloc((size_t) m * sizeof(double));
+  double *s = xmalloc((size_t) m * sizeof(double));
   double rho, rho_prev, pAp, alpha, beta, res0, rnrm;
 
   /* start of CG */
@@ -65,18 +64,18 @@ void cg(int m, const int *rows, const int *cols, const double *values,
   copy(m, b, r);  axpy(m, -1.0, s, r);
   stats->residual = nrm2(m, r);
 
+  free(r);  free(u);  free(p);  free(s);
 }
 
 void cg_fp32(int m, const int *rows, const int *cols, const float *values,
              const float *M, const float *b, const float *xi,
              int max_iter, double tol_res, const char *conv_criterion,
-             float *x, cg_stats_t *stats, cg_memspace_t *memspace)
+             float *x, cg_stats_t *stats)
 {
-  float *r = (float *)memspace->r;
-  float *u = (float *)memspace->u; 
-  float *p = (float *)memspace->p; 
-  float *s = (float *)memspace->s; 
-
+  float *r = xmalloc((size_t) m * sizeof(float));
+  float *u = xmalloc((size_t) m * sizeof(float));
+  float *p = xmalloc((size_t) m * sizeof(float));
+  float *s = xmalloc((size_t) m * sizeof(float));
   float rho, rho_prev, pAp, alpha, beta, res0, rnrm;
 
   /* start of CG */
@@ -119,4 +118,5 @@ void cg_fp32(int m, const int *rows, const int *cols, const float *values,
   copy_fp32(m, b, r);  axpy_fp32(m, -1.0f, s, r);
   stats->residual = nrm2_fp32(m, r);
 
+  free(r);  free(u);  free(p);  free(s);
 }

@@ -291,14 +291,6 @@ Problem_t *UFget(int mat_id)
   return Problem;
 }
 
-void UFfree(Problem_t *Problem)
-{
-  if (Problem == NULL) return;
-  sparse_free(&Problem->A);
-  free(Problem);
-}
-
-
 /*
  * Problem = UFread(filename): a local Matrix Market file, without the index
  * and without downloading.  Name and id come from the SuiteSparse header
@@ -325,4 +317,11 @@ Problem_t *UFread(const char *filename)
     Problem->name[len] = '\0';
   }
   return Problem;
+}
+
+void UFfree(Problem_t *Problem)
+{
+  if (Problem == NULL) return;
+  sparse_free(&Problem->A);
+  free(Problem);
 }

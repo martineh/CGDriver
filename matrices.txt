@@ -1,0 +1,23 @@
+# Matrices for make bench MATRICES=@matrices.txt
+# One or more per line: names (looked up in MATRIX_DIR), ids or .mtx files.
+# Lines (or the rest of a line) after # are ignored.  Sorted by nnz.
+thermomech_TC
+thermomech_dM
+2cubes_sphere
+shipsec8
+shipsec1
+parabolic_fem
+ship_003
+offshore
+shipsec5
+tmt_sym
+thermal2
+x104
+BenElechi1
+af_0_k101
+msdoor
+StocF-1465
+inline_1
+ldoor
+Hook_1498
+Serena

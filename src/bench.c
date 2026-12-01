@@ -158,7 +158,7 @@ void disp_bench(const char *name, int mat_id, int iter, int inner,
   if (breakdown) {
     printf("      *** Breakdown during solve\n");
   }
-  printf("     %-14s | %s | %-4s|%s|%9s|%9s|%8s|%11.3f ms|%9.4f ms/it|\n",
+  printf("     %-14s | %s | %-6s|%s|%9s|%9s|%8s|%11.3f ms|%9.4f ms/it|\n",
          short_name(bench.matrix), name, backend_active(), its,
          octave_fmt(e, sizeof(e), "%.2e", rel_error),
          octave_fmt(r, sizeof(r), "%.2e", rel_residual),

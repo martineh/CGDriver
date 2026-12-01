@@ -28,6 +28,12 @@
 // FP64 -> FP32 narrowing uses DemoteNearest below, not hn::DemoteTo: on RVV,
 // Highway before 1.2 implements DemoteTo(float, double) with vfncvt.rod
 // (round to odd), which is not the round-to-nearest of a C cast.
+//
+// BF16 variants (p16: FP32 arithmetic, p in BF16; bf16: every vector in BF16,
+// FP32 arithmetic; p16d: FP64 arithmetic, p in BF16) convert with the
+// integer helpers of bf16_hwy.h, so the BF16 values are those of
+// single_to_bf16.m with every Highway version.  The product of two BF16
+// numbers is exact in FP32, so vmul_bf16 equals the reference.
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -35,8 +41,10 @@
 #include <hwy/highway.h>
 
 #include "cg_tests.h"
+#include "bf16_hwy.h"
 
 namespace hn = hwy::HWY_NAMESPACE;
+namespace bh = cg_bf16_hwy;
 
 // Register groups of two (LMUL = 2) on RVV, as ScalableTag<T, 1> in the Ginkgo
 // kernels.  Other targets have no register grouping, so there the same code
@@ -47,7 +55,9 @@ namespace {
 
 // FP64 -> FP32 with round to nearest even, as (float) in C.  On RVV the
 // vector types are the native ones, so the intrinsic can be called directly
-// (d = ScalableTag<double, kLmul2>: f64m2 -> f32m1).
+// (d = ScalableTag<double, kLmul2>: f64m2 -> f32m1).  The tail-undisturbed
+// form with a separate merge vector puts the result in registers of its own,
+// as in kernels_rvv.c.
 template <class DF, class V>
 HWY_INLINE hn::VFromD<DF> DemoteNearest(DF df, V v)
 {
@@ -362,6 +372,198 @@ void to_double_hwy(int n, const float *x32, double *x)
       hn::StoreU(hn::PromoteTo(d, hn::LoadU(df, x32 + i)), d, x + i);
     },
     [&](int k) { x[k] = static_cast<double>(x32[k]); });
+}
+
+// ------------------------------------------- p16: FP32, p stored in BF16 --
+
+// x16 = single_to_bf16(x)
+void to_bf16_hwy(int n, const float *x, uint16_t *x16)
+{
+  elementwise<hn::ScalableTag<float, kLmul2>>(n,
+    [&](auto d, int i) { bh::StoreBF16(d, hn::LoadU(d, x + i), x16 + i); },
+    [&](int k) { x16[k] = float_to_bf16(x[k]); });
+}
+
+// y = y + alpha*x, x in BF16
+void axpy_p16_hwy(int n, float alpha, const uint16_t *x, float *y)
+{
+  elementwise<hn::ScalableTag<float, kLmul2>>(n,
+    [&](auto d, int i) {
+      const auto va = hn::Set(d, alpha);
+      hn::StoreU(hn::MulAdd(bh::LoadBF16(d, x + i), va, hn::LoadU(d, y + i)), d, y + i);
+    },
+    [&](int k) { y[k] = y[k] + alpha * bf16_to_float(x[k]); });
+}
+
+// y = single_to_bf16(x + alpha*y), y in BF16, computed in FP32
+void aypx_p16_hwy(int n, float alpha, const float *x, uint16_t *y)
+{
+  elementwise<hn::ScalableTag<float, kLmul2>>(n,
+    [&](auto d, int i) {
+      const auto va = hn::Set(d, alpha);
+      bh::StoreBF16(d, hn::MulAdd(bh::LoadBF16(d, y + i), va, hn::LoadU(d, x + i)), y + i);
+    },
+    [&](int k) { y[k] = float_to_bf16(x[k] + alpha * bf16_to_float(y[k])); });
+}
+
+// x'*y, x in BF16, sum in FP32
+float dot_p16_hwy(int n, const uint16_t *x, const float *y)
+{
+  float res = 0.0f;
+#pragma omp parallel reduction(+:res)
+  {
+    const hn::ScalableTag<float> d;
+    const int LANES    = static_cast<int>(hn::Lanes(d));
+    const int n_chunks = n / LANES;
+    auto vres = hn::Zero(d);
+
+#pragma omp for schedule(static)
+    for (int c = 0; c < n_chunks; c++) {
+      const int i = c * LANES;
+      vres = hn::MulAdd(bh::LoadBF16(d, x + i), hn::LoadU(d, y + i), vres);
+    }
+    res += hn::ReduceSum(d, vres);
+
+#pragma omp single
+    for (int k = n_chunks * LANES; k < n; k++) res += bf16_to_float(x[k]) * y[k];
+  }
+  return res;
+}
+
+// ------------------------ bf16: every vector in BF16, FP32 arithmetic -----
+
+// y = x (bit patterns)
+void copy_bf16_hwy(int n, const uint16_t *x, uint16_t *y)
+{
+  elementwise<hn::ScalableTag<uint16_t, kLmul2>>(n,
+    [&](auto d, int i) { hn::StoreU(hn::LoadU(d, x + i), d, y + i); },
+    [&](int k) { y[k] = x[k]; });
+}
+
+// y = bf16(y + alpha*x)
+void axpy_bf16_hwy(int n, float alpha, const uint16_t *x, uint16_t *y)
+{
+  elementwise<hn::ScalableTag<float, kLmul2>>(n,
+    [&](auto d, int i) {
+      const auto va = hn::Set(d, alpha);
+      bh::StoreBF16(d, hn::MulAdd(bh::LoadBF16(d, x + i), va, bh::LoadBF16(d, y + i)), y + i);
+    },
+    [&](int k) { y[k] = float_to_bf16(bf16_to_float(y[k]) + alpha * bf16_to_float(x[k])); });
+}
+
+// y = bf16(x + alpha*y)
+void aypx_bf16_hwy(int n, float alpha, const uint16_t *x, uint16_t *y)
+{
+  elementwise<hn::ScalableTag<float, kLmul2>>(n,
+    [&](auto d, int i) {
+      const auto va = hn::Set(d, alpha);
+      bh::StoreBF16(d, hn::MulAdd(bh::LoadBF16(d, y + i), va, bh::LoadBF16(d, x + i)), y + i);
+    },
+    [&](int k) { y[k] = float_to_bf16(bf16_to_float(x[k]) + alpha * bf16_to_float(y[k])); });
+}
+
+// x'*y, sum in FP32 (each product is exact in FP32)
+float dot_bf16_hwy(int n, const uint16_t *x, const uint16_t *y)
+{
+  float res = 0.0f;
+#pragma omp parallel reduction(+:res)
+  {
+    const hn::ScalableTag<float> d;
+    const int LANES    = static_cast<int>(hn::Lanes(d));
+    const int n_chunks = n / LANES;
+    auto vres = hn::Zero(d);
+
+#pragma omp for schedule(static)
+    for (int c = 0; c < n_chunks; c++) {
+      const int i = c * LANES;
+      vres = hn::MulAdd(bh::LoadBF16(d, x + i), bh::LoadBF16(d, y + i), vres);
+    }
+    res += hn::ReduceSum(d, vres);
+
+#pragma omp single
+    for (int k = n_chunks * LANES; k < n; k++) res += bf16_to_float(x[k]) * bf16_to_float(y[k]);
+  }
+  return res;
+}
+
+float nrm2_bf16_hwy(int n, const uint16_t *x)
+{
+  const float ss = dot_bf16_hwy(n, x, x);
+  if (ss >= FLT_MIN / FLT_EPSILON && ss <= FLT_MAX) return std::sqrt(ss);
+  return nrm2_bf16_ref(n, x);                        // zero, tiny, huge, Inf or NaN
+}
+
+// z = bf16(x.*y)
+void vmul_bf16_hwy(int n, const uint16_t *x, const uint16_t *y, uint16_t *z)
+{
+  elementwise<hn::ScalableTag<float, kLmul2>>(n,
+    [&](auto d, int i) { bh::StoreBF16(d, hn::Mul(bh::LoadBF16(d, x + i), bh::LoadBF16(d, y + i)), z + i); },
+    [&](int k) { z[k] = float_to_bf16(bf16_to_float(x[k]) * bf16_to_float(y[k])); });
+}
+
+// --------------------------- p16d: FP64 arithmetic, p stored in BF16 -----
+
+// x16 = double_to_bf16(x): round_to_bf16, then exact conversions
+void to_bf16d_hwy(int n, const double *x, uint16_t *x16)
+{
+  elementwise<hn::ScalableTag<double, kLmul2>>(n,
+    [&](auto d, int i) {
+      const hn::Rebind<float, decltype(d)> df;
+      bh::StoreBF16(df, DemoteNearest(df, bh::RoundToBF16(d, hn::LoadU(d, x + i))), x16 + i);
+    },
+    [&](int k) { x16[k] = double_to_bf16(x[k]); });
+}
+
+// y = y + alpha*x, x in BF16
+void axpy_p16d_hwy(int n, double alpha, const uint16_t *x, double *y)
+{
+  elementwise<hn::ScalableTag<double, kLmul2>>(n,
+    [&](auto d, int i) {
+      const hn::Rebind<float, decltype(d)> df;
+      const auto va = hn::Set(d, alpha);
+      const auto vx = hn::PromoteTo(d, bh::LoadBF16(df, x + i));
+      hn::StoreU(hn::MulAdd(vx, va, hn::LoadU(d, y + i)), d, y + i);
+    },
+    [&](int k) { y[k] = y[k] + alpha * static_cast<double>(bf16_to_float(x[k])); });
+}
+
+// y = double_to_bf16(x + alpha*y), y in BF16, computed in FP64
+void aypx_p16d_hwy(int n, double alpha, const double *x, uint16_t *y)
+{
+  elementwise<hn::ScalableTag<double, kLmul2>>(n,
+    [&](auto d, int i) {
+      const hn::Rebind<float, decltype(d)> df;
+      const auto va = hn::Set(d, alpha);
+      const auto vy = hn::PromoteTo(d, bh::LoadBF16(df, y + i));
+      const auto r  = hn::MulAdd(vy, va, hn::LoadU(d, x + i));
+      bh::StoreBF16(df, DemoteNearest(df, bh::RoundToBF16(d, r)), y + i);
+    },
+    [&](int k) { y[k] = double_to_bf16(x[k] + alpha * static_cast<double>(bf16_to_float(y[k]))); });
+}
+
+// x'*y, x in BF16, sum in FP64
+double dot_p16d_hwy(int n, const uint16_t *x, const double *y)
+{
+  double res = 0.0;
+#pragma omp parallel reduction(+:res)
+  {
+    const hn::ScalableTag<double>         d;
+    const hn::Rebind<float, decltype(d)>  df;
+    const int LANES    = static_cast<int>(hn::Lanes(d));
+    const int n_chunks = n / LANES;
+    auto vres = hn::Zero(d);
+
+#pragma omp for schedule(static)
+    for (int c = 0; c < n_chunks; c++) {
+      const int i = c * LANES;
+      vres = hn::MulAdd(hn::PromoteTo(d, bh::LoadBF16(df, x + i)), hn::LoadU(d, y + i), vres);
+    }
+    res += hn::ReduceSum(d, vres);
+
+#pragma omp single
+    for (int k = n_chunks * LANES; k < n; k++) res += static_cast<double>(bf16_to_float(x[k])) * y[k];
+  }
+  return res;
 }
 
 }  // extern "C"
