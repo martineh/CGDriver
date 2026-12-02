@@ -1,5 +1,5 @@
 #include "cg_tests.h"
-#include "memspace.h"
+
 cg_memspace_t *new_memspace(int m) {
 
     double bytes = sizeof(double);
