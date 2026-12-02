@@ -53,6 +53,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <cstdlib>
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,6 +62,16 @@ extern "C" {
 /* ======================================================================== */
 /* Matrix input: sparse.c, mmread.c, UFget.c                                */
 /* ======================================================================== */
+
+typedef struct {
+  void *r;
+  void *u;
+  void *p;
+  void *s;
+} cg_memspace_t;
+
+cg_memspace_t *new_memspace(int m);
+void free_memspace(cg_memspace_t *memspace);
 
 typedef struct {
   int     m, n;       /* number of rows and columns                         */
@@ -386,24 +397,25 @@ int  check_convergence(double res_norm, double res0, double tolres,
 void cg     (int m, const int *rows, const int *cols, const double *values,
              const double *M, const double *b, const double *xi,
              int max_iter, double tol_res, const char *conv_criterion,
-             double *x, cg_stats_t *stats);
+             double *x, cg_stats_t *stats, cg_memspace_t *memspace);
+
 void cg_fp32(int m, const int *rows, const int *cols, const float *values,
              const float *M, const float *b, const float *xi,
              int max_iter, double tol_res, const char *conv_criterion,
-             float *x, cg_stats_t *stats);
+             float *x, cg_stats_t *stats, cg_memspace_t *memspace);
 
 /* [x, stats] = cg_p32(...): A, vectors and arithmetic in FP64, p stored in FP32 */
 void cg_p32 (int m, const int *rows, const int *cols, const double *values,
              const double *M, const double *b, const double *xi,
              int max_iter, double tol_res, const char *conv_criterion,
-             double *x, cg_stats_t *stats);
+             double *x, cg_stats_t *stats, cg_memspace_t *memspace);
 
 /* [x, stats] = cg_s32(...): A, vectors and scalars stored in FP32,
  * arithmetic in FP64 */
 void cg_s32 (int m, const int *rows, const int *cols, const float *values,
              const float *M, const float *b, const float *xi,
              int max_iter, double tol_res, const char *conv_criterion,
-             float *x, cg_stats_t *stats);
+             float *x, cg_stats_t *stats, cg_memspace_t *memspace);
 
 /* [x, stats] = cg_p16(...): A, vectors and arithmetic in FP32, p stored in
  * BF16 */
@@ -432,7 +444,7 @@ void adaptive_free(adaptive_t *S);
 void cg_mpir(int m, const int *rows, const int *cols, const double *values,
              const double *M, const double *b, double *x,
              int max_outer, double tol_outer, int max_inner, double tol_inner,
-             const char *conv_criterion, cg_mpir_stats_t *stats);
+             const char *conv_criterion, cg_mpir_stats_t *stats, cg_memspace_t *memspace);
 
 /* [x, stats] = cg_fp64_p16(m, rows, cols, values, M, b, xi, max_iter,
  *                          tol_res, conv_criterion)

@@ -55,6 +55,7 @@ void run_test_cg_reduced(int mat_id, const sparse_t *A, const double *M,
   double *x    = xmalloc((size_t) m * sizeof(double));
   double *t    = xmalloc((size_t) m * sizeof(double));
   double *tim  = xmalloc((size_t) bench.reps * sizeof(double));
+  cg_memspace_t *memspace =new_memspace(m);
 
   for (i = 0; i < m; i++) xact[i] = 1.0 / sqrt((double) m);  /* xact = ones(m, 1) / sqrt(m); */
   spmv_ref(m, A->rows, A->cols, A->values, xact, b);         /* b    = A * xact;             */
@@ -72,7 +73,7 @@ void run_test_cg_reduced(int mat_id, const sparse_t *A, const double *M,
   /* CG-FP64-p32:  matrix FP64, p FP32 as operand, y FP64 */
   if (bench.run & SOLVER_FP64_P32) {
     TIMED(tim, bench.reps,
-          cg_p32(m, rows, cols, values, M, b, x0, max_iter, tol_res, "", x, &stats));
+          cg_p32(m, rows, cols, values, M, b, x0, max_iter, tol_res, "", x, &stats, memspace));
     finish(" CG-FP64-p32:  ", mat_id, A, x, xact, b, t, &stats,
            spmv_bytes(m, 1, &nnzA, &bval8, 4, 8, xpn), cost_ref, tim);
   }
@@ -100,7 +101,7 @@ void run_test_cg_reduced(int mat_id, const sparse_t *A, const double *M,
     /* CG-FP32:      matrix FP32, x FP32, y FP32 */
     if (bench.run & SOLVER_FP32) {
       TIMED(tim, bench.reps,
-            cg_fp32(m, rows, cols, values32, M32, b32, x032, max_iter, tol_res, "", x32, &stats));
+            cg_fp32(m, rows, cols, values32, M32, b32, x032, max_iter, tol_res, "", x32, &stats, memspace));
       to_double_ref(m, x32, x);                       /* x = double(x);             */
       finish(" CG-FP32:      ", mat_id, A, x, xact, b, t, &stats,
              spmv_bytes(m, 1, &nnzA, &bval4, 4, 4, xpn), cost_ref, tim);
@@ -109,7 +110,7 @@ void run_test_cg_reduced(int mat_id, const sparse_t *A, const double *M,
     /* CG-S32-A64:   matrix, vectors and scalars stored in FP32, arithmetic in FP64 */
     if (bench.run & SOLVER_S32_A64) {
       TIMED(tim, bench.reps,
-            cg_s32(m, rows, cols, values32, M32, b32, x032, max_iter, tol_res, "", x32, &stats));
+            cg_s32(m, rows, cols, values32, M32, b32, x032, max_iter, tol_res, "", x32, &stats, memspace));
       to_double_ref(m, x32, x);                       /* x = double(x);             */
       finish(" CG-S32-A64:   ", mat_id, A, x, xact, b, t, &stats,
              spmv_bytes(m, 1, &nnzA, &bval4, 4, 4, xpn), cost_ref, tim);
@@ -128,5 +129,5 @@ void run_test_cg_reduced(int mat_id, const sparse_t *A, const double *M,
     free(values32);  free(M32);  free(b32);  free(x032);  free(x32);
   }
 
-  free(xact);  free(b);  free(x0);  free(x);  free(t);  free(tim);
+  free(xact);  free(b);  free(x0);  free(x);  free(t);  free(tim); free_memspace(memspace);
 }
