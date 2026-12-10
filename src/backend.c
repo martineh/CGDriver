@@ -65,15 +65,24 @@ typedef struct {
 #define CAT(a, b)  CAT_(a, b)
 #define ENTRY(ret, k, params, args) CAT(k, SUFFIX),
 
+
 static const backend_t backends[] = {
 #define SUFFIX _ref
   { "ref", CG_KERNELS(ENTRY) },
 #undef SUFFIX
+
 #if defined(__riscv_vector)
 #define SUFFIX _rvv
   { "rvv", CG_KERNELS(ENTRY) },
 #undef SUFFIX
 #endif
+
+#if defined(HAVE_SVE2) && defined(__ARM_FEATURE_SVE2)
+#define SUFFIX _sve2
+  { "sve2", CG_KERNELS(ENTRY) },
+#undef SUFFIX
+#endif
+
 #ifdef GO_HIGHWAY
 #define SUFFIX _hwy
   { "hwy", CG_KERNELS(ENTRY) },

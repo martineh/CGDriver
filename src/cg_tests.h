@@ -197,6 +197,7 @@ void   spmv_s32 (int m, const int *rows, const int *cols, const float *values,
 CG_DECLARE_KERNELS(_ref)     /* reference: plain loops, the baseline          */
 CG_DECLARE_KERNELS(_rvv)     /* RVV 1.0 intrinsics, one thread                */
 CG_DECLARE_KERNELS(_hwy)     /* Google Highway, OpenMP threads                */
+CG_DECLARE_KERNELS(_sve2)    /* ARM SVE2 intrinsics                           */
 
 /* Select the backend by name ("ref", "rvv", "hwy"); 0 if it is compiled in */
 int         backend_select(const char *name);

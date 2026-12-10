@@ -100,6 +100,9 @@ void spmv_fp32_hwy(int m, const int *rows, const int *cols, const float *values,
   }
 }
 
+
+
+//ORIGINAL HIGHWAY
 void spmv_p32_hwy(int m, const int *rows, const int *cols, const double *values,
                   const float *x, double *y)
 {
@@ -132,6 +135,9 @@ void spmv_p32_hwy(int m, const int *rows, const int *cols, const double *values,
     }
   }
 }
+
+
+
 
 void spmv_s32_hwy(int m, const int *rows, const int *cols, const float *values,
                   const float *x, float *y)
