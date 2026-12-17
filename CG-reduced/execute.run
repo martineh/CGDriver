@@ -1,0 +1,8 @@
+
+
+#make && OMP_NUM_THREADS=1 taskset -c 2 ./pcg_lp --mtx /root/matrix/BenElechi1/BenElechi1.mtx --tol 0.0001 --reps 1 --fused 0 --csv output/results.csv
+make && OMP_NUM_THREADS=1  taskset -c 2    ./pcg_lp --case 1 --tol 0.0001 --reps 1 --fused 1 --csv output/3DCavity_1.csv
+make && OMP_NUM_THREADS=1  taskset -c 2    ./pcg_lp --case 2 --tol 0.0001 --reps 1 --fused 1 --csv output/DriverAer12_1.csv
+make && OMP_NUM_THREADS=38 taskset -c 0-37 ./pcg_lp --case 1 --tol 0.0001 --reps 1 --fused 1 --csv output/3DCavity_38.csv
+make && OMP_NUM_THREADS=38 taskset -c 0-37 ./pcg_lp --case 2 --tol 0.0001 --reps 1 --fused 1 --csv output/DriverAer12_38.csv
+
