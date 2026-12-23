@@ -22,7 +22,13 @@
  *                                      The classification of the matrix and the diagonal scaling
  *                                      are computed once and reused for all the right-hand sides.
  *
+ *   ./pcg_lp --stencil 7|19|27|125 --grid N [--tol t] [--nrhs k] [options]
+ *                                      Same as --mtx, but A is generated in memory: Neumann
+ *                                      graph Laplacian on an N^3 grid (n = N^3) with a reference
+ *                                      cell (SPD, M-matrix). nnz must stay below 2^31.
+ *
  * Options:
+ *   --nrhs k           number of right-hand sides in --mtx / --stencil mode (default 5 or 3)
  *   --solvers fp64,fp32,fp32_p16,u16rs,u16rs_p16  (default: all)
  *   --fused 0|1|2      0 unfused, 1 fused, 2 both (default)
  *   --sve 0|1|2        0 scalar, 1 SVE2, 2 both (default 2 if built with SVE, else 0)
@@ -39,6 +45,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <limits.h>
 #include <omp.h>
 #ifdef USE_SVE
 #include <arm_sve.h>
@@ -61,7 +68,7 @@ static int cmpd(const void *a, const void *b)
 
 static void usage(void)
 {
-  fprintf(stderr, "usage: pcg_lp --case 1|2 | --mtx A [--tol t]\n"
+  fprintf(stderr, "usage: pcg_lp --case 1|2 | --mtx A | --stencil 7|19|27|125 --grid N [--tol t] [--nrhs k]\n"
                   "       [--solvers list] [--fused 0|1|2] [--sve 0|1|2] [--reps N] [--margin m]\n"
                   "       [--maxit N] [--nojacobi] [--csv file]\n");
   exit(1);
@@ -111,12 +118,89 @@ static void make_xstar(int n, int k, double *x)
   }
 }
 
+
+/* ------------------------------------------------------------------------------------------
+ * Generated matrix (--stencil S --grid N): graph Laplacian of an N^3 grid with Neumann
+ * boundaries (off-diagonals -1, diagonal = number of neighbours), plus 1 on the diagonal of
+ * cell 0 (reference cell). Symmetric, positive definite, M-matrix (like the pressure matrices).
+ *   stencil  7: faces                       (6 off-diagonal entries per interior row)
+ *   stencil 19: faces + edges               (18)
+ *   stencil 27: full 3x3x3 cube             (26)
+ *   stencil 125: full 5x5x5 cube            (124)
+ * Rows have sorted columns and include the diagonal entry, as read_matrix() returns them.
+ * ------------------------------------------------------------------------------------------ */
+
+static int stencil_offsets(int stencil, int off[][3])       /* includes (0,0,0); sorted by (dz,dy,dx) */
+{
+  int r = stencil == 125 ? 2 : 1, m = 0;
+  for (int dz = -r; dz <= r; dz++)
+    for (int dy = -r; dy <= r; dy++)
+      for (int dx = -r; dx <= r; dx++) {
+        int a = abs(dx) + abs(dy) + abs(dz);
+        int keep = stencil == 7 ? (a <= 1) : stencil == 19 ? (a <= 2) : 1;
+        if (keep) { off[m][0] = dx; off[m][1] = dy; off[m][2] = dz; m++; }
+      }
+  return m;
+}
+
+static csr64 *generate_stencil(int N, int stencil)
+{
+  int off[125][3];
+  const int m = stencil_offsets(stencil, off);
+  const int64_t n64 = (int64_t)N * N * N;
+  if (n64 >= INT_MAX) { fprintf(stderr, "grid %d: too many rows\n", N); exit(1); }
+  const int n = (int)n64;
+
+  csr64 *A = malloc(sizeof(csr64));
+  A->n = n;
+  A->rp = xalloc(sizeof(int) * ((size_t)n + 1));
+  A->rp[0] = 0;
+#pragma omp parallel for schedule(static)
+  for (int i = 0; i < n; i++) {
+    int x = i % N, y = (i / N) % N, z = i / (N * N), c = 0;
+    for (int k = 0; k < m; k++) {
+      int xx = x + off[k][0], yy = y + off[k][1], zz = z + off[k][2];
+      if (xx >= 0 && xx < N && yy >= 0 && yy < N && zz >= 0 && zz < N) c++;
+    }
+    A->rp[i + 1] = c;
+  }
+  int64_t acc = 0;
+  for (int i = 0; i < n; i++) {
+    acc += A->rp[i + 1];
+    if (acc > INT_MAX) { fprintf(stderr, "nnz exceeds 2^31-1: int32 row pointers cannot hold it\n"); exit(1); }
+    A->rp[i + 1] = (int)acc;
+  }
+  A->nnz = acc;
+  A->ci  = xalloc(sizeof(int) * (size_t)acc);
+  A->val = xalloc(sizeof(double) * (size_t)acc);
+#pragma omp parallel for schedule(static)
+  for (int i = 0; i < n; i++) {
+    int x = i % N, y = (i / N) % N, z = i / (N * N);
+    int p = A->rp[i], dpos = -1;
+    double dsum = 0.0;
+    for (int k = 0; k < m; k++) {
+      int xx = x + off[k][0], yy = y + off[k][1], zz = z + off[k][2];
+      if (xx < 0 || xx >= N || yy < 0 || yy >= N || zz < 0 || zz >= N) continue;
+      if (off[k][0] == 0 && off[k][1] == 0 && off[k][2] == 0) {
+        dpos = p;  A->ci[p] = i;  A->val[p] = 0.0;
+      } else {
+        A->ci[p] = (zz * N + yy) * N + xx;  A->val[p] = -1.0;  dsum += 1.0;
+      }
+      p++;
+    }
+    A->val[dpos] = dsum + (i == 0 ? 1.0 : 0.0);
+  }
+  return A;
+}
+
 int main(int argc, char **argv)
 {
   const char *mtx = NULL, *rhs = NULL, *x0 = "", *csv = NULL, *cname = "custom";
   double tol = -1, relTol = -1;
   char solvers[256] = "fp64,fp32,fp32_p16,u16rs,u16rs_p16";
   int fused_sel = 2, reps = 5, maxit = 20000, jacobi = 1, case_mode = 0;
+  int stencil = 0, grid = 0, nrhs_opt = 0;
+  char gname[64] = "";
 #ifdef USE_SVE
   int sve_sel = 2;
 #else
@@ -142,6 +226,9 @@ int main(int argc, char **argv)
       } else usage();
     }
     else if (!strcmp(argv[a], "--mtx") && a + 1 < argc)     { mtx = argv[++a]; case_mode = 0; }
+    else if (!strcmp(argv[a], "--stencil") && a + 1 < argc) stencil = atoi(argv[++a]);
+    else if (!strcmp(argv[a], "--grid") && a + 1 < argc)    grid = atoi(argv[++a]);
+    else if (!strcmp(argv[a], "--nrhs") && a + 1 < argc)    nrhs_opt = atoi(argv[++a]);
     else if (!strcmp(argv[a], "--tol") && a + 1 < argc)     tol = atof(argv[++a]);
     else if (!strcmp(argv[a], "--solvers") && a + 1 < argc) { strncpy(solvers, argv[++a], 255); solvers[255] = 0; }
     else if (!strcmp(argv[a], "--fused") && a + 1 < argc)   fused_sel = atoi(argv[++a]);
@@ -152,6 +239,11 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[a], "--csv") && a + 1 < argc)     csv = argv[++a];
     else if (!strcmp(argv[a], "--nojacobi"))                jacobi = 0;
     else usage();
+  }
+  if (stencil || grid) {                  /* generated matrix instead of a file */
+    if (case_mode || !(stencil == 7 || stencil == 19 || stencil == 27 || stencil == 125) || grid < 2) usage();
+    snprintf(gname, sizeof gname, "stencil%d_grid%d", stencil, grid);
+    cname = gname;  mtx = gname;
   }
   if (!mtx) usage();
   if (!case_mode) {                       /* generic matrix: relative residual, x0 = 0 */
@@ -176,13 +268,14 @@ int main(int argc, char **argv)
   printf("\n");
 
   double t0 = wtime();
-  csr64 *A = read_matrix(mtx);
+  csr64 *A = stencil ? generate_stencil(grid, stencil) : read_matrix(mtx);
   int n = A->n;
   FILE *f = NULL;
   if (csv) f = fopen(csv, "w");
 
   /* ---- problems: one per right-hand side (1 with --case) ---- */
   int nrhs = case_mode ? 1 : (n < 10000 ? 5 : 3);
+  if (!case_mode && nrhs_opt > 0) nrhs = nrhs_opt > MAXRHS ? MAXRHS : nrhs_opt;
   problem Ps[MAXRHS];
   double  thr_run[MAXRHS];                /* threshold handed to the solvers */
 
@@ -192,8 +285,8 @@ int main(int argc, char **argv)
     printf("  rows = %d, nnz = %lld (%.2f per row), read+setup %.2f s\n", n, (long long)A->nnz,
            (double)A->nnz / n, wtime() - t0);
   } else {
-    printf("  rows = %d, nnz = %lld (%.2f per row), read %.2f s\n", n, (long long)A->nnz,
-           (double)A->nnz / n, wtime() - t0);
+    printf("  rows = %d, nnz = %lld (%.2f per row), %s %.2f s\n", n, (long long)A->nnz,
+           (double)A->nnz / n, stencil ? "generated" : "read", wtime() - t0);
     t0 = wtime();
     problem Pm;
     setup_matrix(A, &Pm);                 /* classification and D^{-1/2}: once per matrix */
@@ -408,7 +501,6 @@ int main(int argc, char **argv)
              rs[i].solver, rs[i].sve ? "sve2" : "scalar", rs[i].fused ? "fused" : "-", r64, r32, rbase);
     }
   }
-  
   if (f) fclose(f);
 
   free(ch);
