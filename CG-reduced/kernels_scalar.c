@@ -88,9 +88,70 @@ DEF_SPMV32(spmv32_sh_g, AV_F32, XV_F16, 1)
 DEF_SPMV32(spmv32_hs_g, AV_F16, XV_F32, 1)
 DEF_SPMV32(spmv32_hh_g, AV_F16, XV_F16, 1)
 
+/* ---- SELL-C-sigma SpMV (C = SELL_C32): for each chunk, C partial sums advance together, one
+ *      stored entry of each of the C rows per step; then y = diag.*x + sums for the rows of the
+ *      chunk that exist (the last chunk may be partial). Each thread owns whole chunks. ---- */
+#define DEF_SELL32(NAME, AV, XV, G)                                                        \
+static void NAME(const op32 *A, const float *x, const f16 *xh, float *y, double *gamma)    \
+{                                                                                          \
+  const int n = A->n;                                                                      \
+  int nt = 1;                                                                              \
+  double part[MAXTHREADS];                                                                 \
+  const int *ci = A->ci;                                                                   \
+  const int64_t *cp = A->cp;                                                               \
+  const float *vf = (const float *)A->val;                                                 \
+  const f16 *vh = (const f16 *)A->val;                                                     \
+  const float *d = A->diag;                                                                \
+  (void)vf; (void)vh; (void)x; (void)xh; (void)part; (void)gamma;                          \
+  _Pragma("omp parallel")                                                                  \
+  {                                                                                        \
+    int lo, hi; prange(n, &lo, &hi);                                                       \
+    const int b0 = lo / SELL_C32, b1 = lo < hi ? (hi + SELL_C32 - 1) / SELL_C32 : b0;      \
+    double g = 0.0;                                                                        \
+    for (int b = b0; b < b1; b++) {                                                        \
+      float acc[SELL_C32];                                                                 \
+      for (int s = 0; s < SELL_C32; s++) acc[s] = 0.0f;                                    \
+      const int64_t k1 = cp[b + 1];                                                        \
+      for (int64_t k = cp[b]; k < k1; k += SELL_C32)                                       \
+        for (int s = 0; s < SELL_C32; s++) acc[s] += AV(k + s) * XV(ci[k + s]);            \
+      const int r0 = b * SELL_C32, nr = n - r0 < SELL_C32 ? n - r0 : SELL_C32;             \
+      for (int s = 0; s < nr; s++) {                                                       \
+        const int i = r0 + s;                                                              \
+        const float xi = XV(i);                                                            \
+        const float sv = d[i] * xi + acc[s];                                               \
+        y[i] = sv;                                                                         \
+        if (G) g += (double)xi * (double)sv;                                               \
+      }                                                                                    \
+    }                                                                                      \
+    if (G) part[omp_get_thread_num()] = g;                                                 \
+    _Pragma("omp single nowait")                                                           \
+    nt = omp_get_num_threads();                                                            \
+  }                                                                                        \
+  if (G) *gamma = sum_parts(part, nt);                                                     \
+}
+
+DEF_SELL32(sell32_ss,   AV_F32, XV_F32, 0)
+DEF_SELL32(sell32_sh,   AV_F32, XV_F16, 0)
+DEF_SELL32(sell32_hs,   AV_F16, XV_F32, 0)
+DEF_SELL32(sell32_hh,   AV_F16, XV_F16, 0)
+DEF_SELL32(sell32_ss_g, AV_F32, XV_F32, 1)
+DEF_SELL32(sell32_sh_g, AV_F32, XV_F16, 1)
+DEF_SELL32(sell32_hs_g, AV_F16, XV_F32, 1)
+DEF_SELL32(sell32_hh_g, AV_F16, XV_F16, 1)
+
 static void spmv32(const op32 *A, const float *x, const f16 *xh, float *y, double *gamma)
 {
   const int VH = A->vtype == VAL_F16, XH = xh != NULL;
+  if (A->fmt == FMT_SELL) {
+    if (gamma) {
+      if (!VH) { if (!XH) sell32_ss_g(A, x, xh, y, gamma); else sell32_sh_g(A, x, xh, y, gamma); }
+      else     { if (!XH) sell32_hs_g(A, x, xh, y, gamma); else sell32_hh_g(A, x, xh, y, gamma); }
+    } else {
+      if (!VH) { if (!XH) sell32_ss(A, x, xh, y, NULL);    else sell32_sh(A, x, xh, y, NULL); }
+      else     { if (!XH) sell32_hs(A, x, xh, y, NULL);    else sell32_hh(A, x, xh, y, NULL); }
+    }
+    return;
+  }
   if (gamma) {
     if (!VH) { if (!XH) spmv32_ss_g(A, x, xh, y, gamma); else spmv32_sh_g(A, x, xh, y, gamma); }
     else     { if (!XH) spmv32_hs_g(A, x, xh, y, gamma); else spmv32_hh_g(A, x, xh, y, gamma); }
@@ -434,8 +495,48 @@ static void NAME(const op64 *A, const double *x, double *y, double *gamma)      
 DEF_SPMV64(spmv64_n, 0)
 DEF_SPMV64(spmv64_g, 1)
 
+#define DEF_SELL64(NAME, G)                                                                \
+static void NAME(const op64 *A, const double *x, double *y, double *gamma)                 \
+{                                                                                          \
+  const int n = A->n;                                                                      \
+  int nt = 1;                                                                              \
+  double part[MAXTHREADS];                                                                 \
+  const int *ci = A->ci;                                                                   \
+  const int64_t *cp = A->cp;                                                               \
+  const double *v = A->val, *d = A->diag;                                                  \
+  (void)part; (void)gamma;                                                                 \
+  _Pragma("omp parallel")                                                                  \
+  {                                                                                        \
+    int lo, hi; prange(n, &lo, &hi);                                                       \
+    const int b0 = lo / SELL_C64, b1 = lo < hi ? (hi + SELL_C64 - 1) / SELL_C64 : b0;      \
+    double g = 0.0;                                                                        \
+    for (int b = b0; b < b1; b++) {                                                        \
+      double acc[SELL_C64];                                                                \
+      for (int s = 0; s < SELL_C64; s++) acc[s] = 0.0;                                     \
+      const int64_t k1 = cp[b + 1];                                                        \
+      for (int64_t k = cp[b]; k < k1; k += SELL_C64)                                       \
+        for (int s = 0; s < SELL_C64; s++) acc[s] += v[k + s] * x[ci[k + s]];              \
+      const int r0 = b * SELL_C64, nr = n - r0 < SELL_C64 ? n - r0 : SELL_C64;             \
+      for (int s = 0; s < nr; s++) {                                                       \
+        const int i = r0 + s;                                                              \
+        const double sv = d[i] * x[i] + acc[s];                                            \
+        y[i] = sv;                                                                         \
+        if (G) g += x[i] * sv;                                                             \
+      }                                                                                    \
+    }                                                                                      \
+    if (G) part[omp_get_thread_num()] = g;                                                 \
+    _Pragma("omp single nowait")                                                           \
+    nt = omp_get_num_threads();                                                            \
+  }                                                                                        \
+  if (G) *gamma = sum_parts(part, nt);                                                     \
+}
+
+DEF_SELL64(sell64_n, 0)
+DEF_SELL64(sell64_g, 1)
+
 static void spmv64(const op64 *A, const double *x, double *y, double *gamma)
 {
+  if (A->fmt == FMT_SELL) { if (gamma) sell64_g(A, x, y, gamma); else sell64_n(A, x, y, NULL); return; }
   if (gamma) spmv64_g(A, x, y, gamma); else spmv64_n(A, x, y, NULL);
 }
 

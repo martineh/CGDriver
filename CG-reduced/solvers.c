@@ -36,17 +36,22 @@ static float pow2ceil(float x)
   return ldexpf(1.0f, e);           /* >= x */
 }
 
+/* SpMV bytes: values and column indices of the stored entries (SELL: including padding), row
+ * pointers (CSR: 4 B per row) or chunk offsets (SELL: 8 B per chunk), diagonal, operand read
+ * once and result */
 static double spmv_bytes32(const op32 *A, int xbytes)
 {
-  double n = A->n, nnz = (double)A->nnz;
+  double n = A->n, ns = (double)A->nstored;
   int vb = A->vtype == VAL_F16 ? 2 : 4;
-  return nnz * (vb + 4) + 4.0 * (n + 1) + 4.0 * n /* diag */ + xbytes * n + 4.0 * n /* y */;
+  double ptrs = A->fmt == FMT_SELL ? 8.0 * (A->nchunks + 1) : 4.0 * (n + 1);
+  return ns * (vb + 4) + ptrs + 4.0 * n /* diag */ + xbytes * n + 4.0 * n /* y */;
 }
 
 static double spmv_bytes64(const op64 *A)
 {
-  double n = A->n, nnz = (double)A->nnz;
-  return nnz * 12.0 + 4.0 * (n + 1) + 8.0 * n + 8.0 * n + 8.0 * n;
+  double n = A->n, ns = (double)A->nstored;
+  double ptrs = A->fmt == FMT_SELL ? 8.0 * (A->nchunks + 1) : 4.0 * (n + 1);
+  return ns * 12.0 + ptrs + 8.0 * n + 8.0 * n + 8.0 * n;
 }
 
 /* ============================================================== FP32 family */

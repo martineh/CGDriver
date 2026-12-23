@@ -36,6 +36,12 @@
  *   --margin m         solvers stop at m*threshold (default 0.5 with --case, 1 with --mtx)
  *   --maxit N          (default 20000)
  *   --nojacobi         do not apply the Jacobi step (diagonal of the scaled operator = 1+O(u))
+ *   --format csr|sell|both   storage of the off-diagonal entries (default csr). sell = SELL-C-sigma
+ *                      with C = VLEN/32 rows per chunk for the FP32 family and VLEN/64 for FP64
+ *                      (VLEN fixed in the Makefile; the SVE2 kernels require it to match the
+ *                      vector length of the machine)
+ *   --sigma S          SELL sorting window in rows (default 1: no sorting; S > 1 sorts the rows by
+ *                      decreasing length inside each window of S rows, as a symmetric permutation)
  *   --csv file         append one line per run configuration (last column: right-hand side index)
  * The number of threads is set with OMP_NUM_THREADS (and OMP_PROC_BIND/OMP_PLACES).
  */
@@ -53,7 +59,7 @@
 
 typedef struct {
   char   solver[32];
-  int    fused, sve, iter, brk, ok;
+  int    fused, sve, fmt, iter, brk, ok;
   double R, red, relres, tmin, tmed, bytes;
 } result;
 
@@ -70,7 +76,7 @@ static void usage(void)
 {
   fprintf(stderr, "usage: pcg_lp --case 1|2 | --mtx A | --stencil 7|19|27|125 --grid N [--tol t] [--nrhs k]\n"
                   "       [--solvers list] [--fused 0|1|2] [--sve 0|1|2] [--reps N] [--margin m]\n"
-                  "       [--maxit N] [--nojacobi] [--csv file]\n");
+                  "       [--maxit N] [--nojacobi] [--format csr|sell|both] [--sigma S] [--csv file]\n");
   exit(1);
 }
 
@@ -118,7 +124,6 @@ static void make_xstar(int n, int k, double *x)
   }
 }
 
-
 /* ------------------------------------------------------------------------------------------
  * Generated matrix (--stencil S --grid N): graph Laplacian of an N^3 grid with Neumann
  * boundaries (off-diagonals -1, diagonal = number of neighbours), plus 1 on the diagonal of
@@ -126,18 +131,20 @@ static void make_xstar(int n, int k, double *x)
  *   stencil  7: faces                       (6 off-diagonal entries per interior row)
  *   stencil 19: faces + edges               (18)
  *   stencil 27: full 3x3x3 cube             (26)
+ *   stencil 57: cells with dx^2+dy^2+dz^2 <= 5 (56)
  *   stencil 125: full 5x5x5 cube            (124)
  * Rows have sorted columns and include the diagonal entry, as read_matrix() returns them.
  * ------------------------------------------------------------------------------------------ */
 
 static int stencil_offsets(int stencil, int off[][3])       /* includes (0,0,0); sorted by (dz,dy,dx) */
 {
-  int r = stencil == 125 ? 2 : 1, m = 0;
+  int r = (stencil == 125 || stencil == 57) ? 2 : 1, m = 0;
   for (int dz = -r; dz <= r; dz++)
     for (int dy = -r; dy <= r; dy++)
       for (int dx = -r; dx <= r; dx++) {
         int a = abs(dx) + abs(dy) + abs(dz);
-        int keep = stencil == 7 ? (a <= 1) : stencil == 19 ? (a <= 2) : 1;
+        int d2 = dx * dx + dy * dy + dz * dz;
+        int keep = stencil == 7 ? (a <= 1) : stencil == 19 ? (a <= 2) : stencil == 57 ? (d2 <= 5) : 1;
         if (keep) { off[m][0] = dx; off[m][1] = dy; off[m][2] = dz; m++; }
       }
   return m;
@@ -199,6 +206,7 @@ int main(int argc, char **argv)
   double tol = -1, relTol = -1;
   char solvers[256] = "fp64,fp32,fp32_p16,u16rs,u16rs_p16";
   int fused_sel = 2, reps = 5, maxit = 20000, jacobi = 1, case_mode = 0;
+  int fmt_sel = 0, sigma = 1;            /* 0 CSR, 1 SELL, 2 both */
   int stencil = 0, grid = 0, nrhs_opt = 0;
   char gname[64] = "";
 #ifdef USE_SVE
@@ -238,6 +246,14 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[a], "--maxit") && a + 1 < argc)   maxit = atoi(argv[++a]);
     else if (!strcmp(argv[a], "--csv") && a + 1 < argc)     csv = argv[++a];
     else if (!strcmp(argv[a], "--nojacobi"))                jacobi = 0;
+    else if (!strcmp(argv[a], "--format") && a + 1 < argc) {
+      a++;
+      if      (!strcmp(argv[a], "csr"))  fmt_sel = 0;
+      else if (!strcmp(argv[a], "sell")) fmt_sel = 1;
+      else if (!strcmp(argv[a], "both")) fmt_sel = 2;
+      else usage();
+    }
+    else if (!strcmp(argv[a], "--sigma") && a + 1 < argc)   sigma = atoi(argv[++a]);
     else usage();
   }
   if (stencil || grid) {                  /* generated matrix instead of a file */
@@ -266,6 +282,21 @@ int main(int argc, char **argv)
   printf(", SVE vector length %d bits", (int)svcntb() * 8);
 #endif
   printf("\n");
+  if (sigma < 1) sigma = 1;
+  if (fmt_sel != 0) {
+    printf("  SELL-C-sigma: C = %d (FP32 family), %d (FP64), sigma = %d, compiled for VLEN = %d bits\n",
+           SELL_C32, SELL_C64, sigma, SELL_VLEN);
+#ifdef USE_SVE
+    if ((int)svcntb() * 8 != SELL_VLEN && sve_sel != 0)
+      printf("  WARNING: the machine's vector length (%d bits) differs from VLEN = %d: the SVE2 SELL\n"
+             "           kernels are skipped (rebuild with make VLEN=%d)\n",
+             (int)svcntb() * 8, SELL_VLEN, (int)svcntb() * 8);
+#endif
+  }
+  int sell_sve_ok = 1;
+#ifdef USE_SVE
+  sell_sve_ok = (int)svcntb() * 8 == SELL_VLEN;
+#endif
 
   double t0 = wtime();
   csr64 *A = stencil ? generate_stencil(grid, stencil) : read_matrix(mtx);
@@ -323,11 +354,11 @@ int main(int argc, char **argv)
   printf("  solvers stop at %.2f x threshold%s; Jacobi step: %s; %d timed repetitions\n",
          margin, case_mode ? "" : " (2-norm of the recursive residual)", jacobi ? "yes" : "no", reps);
   if (case_mode)
-    printf("  %-15s %-7s %-6s %6s %10s %10s %4s %9s %9s %8s %8s %7s\n", "solver", "kernels", "fused",
-           "iter", "R", "R/R0", "ok", "tmin(s)", "tmed(s)", "ms/iter", "MB/iter", "GB/s");
+    printf("  %-15s %-5s %-7s %-6s %6s %10s %10s %4s %9s %9s %8s %8s %7s\n", "solver", "fmt", "kernels",
+           "fused", "iter", "R", "R/R0", "ok", "tmin(s)", "tmed(s)", "ms/iter", "MB/iter", "GB/s");
   else
-    printf("  %-3s %-15s %-7s %-6s %6s %10s %4s %9s %9s %8s %8s %7s\n", "rhs", "solver",
-           "kernels", "fused", "iter", "relres", "ok", "tmin(s)", "tmed(s)", "ms/iter",
+    printf("  %-3s %-15s %-5s %-7s %-6s %6s %10s %4s %9s %9s %8s %8s %7s\n", "rhs", "solver",
+           "fmt", "kernels", "fused", "iter", "relres", "ok", "tmin(s)", "tmed(s)", "ms/iter",
            "MB/iter", "GB/s");
 
   result res[MAXRHS][MAXRES];
@@ -352,14 +383,21 @@ int main(int argc, char **argv)
     else if (sidx == 2) strcpy(label, "PCG_FP32_p16");
     else snprintf(label, sizeof label, "PCG_%s%s", Ps[0].is_mmatrix ? "U16RS" : "U16C", p16 ? "_p16" : "");
 
+    for (int fm = 0; fm <= 1; fm++) {
+    if ((fmt_sel == 0 && fm == 1) || (fmt_sel == 1 && fm == 0)) continue;
+    const char *fmtname = fm ? "sell" : "csr";
     /* The stored operator depends on the matrix only (dh, is_mmatrix), so it is built ONCE per
-     * solver and reused for every right-hand side; only W.bh changes from one to the next. */
+     * solver and format and reused for every right-hand side; only W.bh changes from one to the
+     * next. With SELL and sigma > 1 the operator is P A P^T: perm[i] is the original row of row
+     * i, and bh, w and the solution are permuted accordingly (outside the timed solves). */
     const problem *P0 = &Ps[0];
+    const int *perm = NULL;
     op64 O64; op32 O32;
     work64 W64; work32 W32;
     double ts = wtime(), eps = 0.0;
     if (is64) {
       build_op64(A, P0, &O64);
+      if (fm) { op64_to_sell(&O64, sigma);  perm = O64.perm; }
       W64.n = n;
       double **v[7] = {&W64.c, &W64.r, &W64.z, &W64.p, &W64.q, &W64.w, &W64.bh};
       for (int k = 0; k < 7; k++) *v[k] = xalloc(sizeof(double) * (size_t)n);
@@ -369,12 +407,14 @@ int main(int argc, char **argv)
         for (int i = lo; i < hi; i++) {
           W64.c[i] = W64.r[i] = W64.z[i] = W64.p[i] = W64.q[i] = 0.0;
           /* w = D^{1/2} 1 (L1 stop) or a_ii = D (L2 stop: nu = sum w r^2) */
-          W64.w[i] = g_stop_l2 ? 1.0 / (P0->dh[i] * P0->dh[i]) : 1.0 / P0->dh[i];
-          W64.bh[i] = P0->bh[i];
+          const int pi = perm ? perm[i] : i;
+          W64.w[i] = g_stop_l2 ? 1.0 / (P0->dh[pi] * P0->dh[pi]) : 1.0 / P0->dh[pi];
+          W64.bh[i] = P0->bh[pi];
         }
       }
     } else {
       build_op32(A, P0, f16v, &O32, &eps);
+      if (fm) { op32_to_sell(&O32, sigma);  perm = O32.perm; }
       W32.n = n;
       float **v[7] = {&W32.c, &W32.r, &W32.z, &W32.p, &W32.q, &W32.w, &W32.bh};
       for (int k = 0; k < 7; k++) *v[k] = xalloc(sizeof(float) * (size_t)n);
@@ -384,15 +424,23 @@ int main(int argc, char **argv)
         int lo, hi; prange(n, &lo, &hi);
         for (int i = lo; i < hi; i++) {
           W32.c[i] = W32.r[i] = W32.z[i] = W32.p[i] = W32.q[i] = 0.0f;  W32.h[i] = (f16)0.0f;
-          W32.w[i] = g_stop_l2 ? (float)(1.0 / (P0->dh[i] * P0->dh[i])) : (float)(1.0 / P0->dh[i]);
-          W32.bh[i] = (float)P0->bh[i];
+          const int pi = perm ? perm[i] : i;
+          W32.w[i] = g_stop_l2 ? (float)(1.0 / (P0->dh[pi] * P0->dh[pi])) : (float)(1.0 / P0->dh[pi]);
+          W32.bh[i] = (float)P0->bh[pi];
         }
       }
     }
     ts = wtime() - ts;
-    printf("  %s: setup (scaling, conversion%s, first touch) %.3f s%s", label,
-           f16v ? ", compensation" : "", ts, is64 ? "\n" : "");
-    if (!is64) printf(", ||A~ - Ah||_inf = %.2e\n", eps);
+    printf("  %s [%s]: setup (scaling, conversion%s%s, first touch) %.3f s", label, fmtname,
+           f16v ? ", compensation" : "", fm ? ", SELL" : "", ts);
+    if (!is64) printf(", ||A~ - Ah||_inf = %.2e", eps);
+    if (fm) {
+      const int64_t nnz = is64 ? O64.nnz : O32.nnz, ns = is64 ? O64.nstored : O32.nstored;
+      printf(", C = %d, sigma = %d, padding %.2f %% (%lld stored / %lld)", is64 ? O64.C : O32.C,
+             sigma, 100.0 * (double)(ns - nnz) / (double)(nnz > 0 ? nnz : 1), (long long)ns,
+             (long long)nnz);
+    }
+    printf("\n");
 
     for (int kr = 0; kr < nrhs; kr++) {
       const problem *P = &Ps[kr];
@@ -401,19 +449,20 @@ int main(int argc, char **argv)
 #pragma omp parallel
           {
             int lo, hi; prange(n, &lo, &hi);
-            for (int i = lo; i < hi; i++) W64.bh[i] = P->bh[i];
+            for (int i = lo; i < hi; i++) W64.bh[i] = P->bh[perm ? perm[i] : i];
           }
         } else {
 #pragma omp parallel
           {
             int lo, hi; prange(n, &lo, &hi);
-            for (int i = lo; i < hi; i++) W32.bh[i] = (float)P->bh[i];
+            for (int i = lo; i < hi; i++) W32.bh[i] = (float)P->bh[perm ? perm[i] : i];
           }
         }
       }
 
       for (int kv = 0; kv <= 1; kv++) {
         if ((sve_sel == 0 && kv == 1) || (sve_sel == 1 && kv == 0)) continue;
+        if (kv == 1 && fm == 1 && !sell_sve_ok) continue;    /* SELL chunk != vector length */
         for (int fu = 0; fu <= 1; fu++) {
           if ((fused_sel == 0 && fu == 1) || (fused_sel == 1 && fu == 0)) continue;
           solver_opts o = { fu, p16, jacobi, margin, maxit };
@@ -435,10 +484,10 @@ int main(int argc, char **argv)
             }
             if (rep >= 0) times[rep] = st.t;
           }
-          for (int i = 0; i < n; i++) ch[i] = is64 ? W64.c[i] : (double)W32.c[i];
+          for (int i = 0; i < n; i++) ch[perm ? perm[i] : i] = is64 ? W64.c[i] : (double)W32.c[i];
           result *R = &res[kr][nres[kr]++];
           strcpy(R->solver, label);
-          R->fused = fu;  R->sve = kv;  R->iter = st.iter;  R->brk = st.breakdown;
+          R->fused = fu;  R->sve = kv;  R->fmt = fm;  R->iter = st.iter;  R->brk = st.breakdown;
           final_check(A, P, ch, &R->R, &R->relres);
           R->red = R->R / P->R0;
           if (case_mode) R->ok = R->R < fmax(tol, relTol * P->R0);   /* OpenFOAM criterion */
@@ -449,20 +498,21 @@ int main(int argc, char **argv)
           free(times);
           double per = st.iter > 0 ? st.iter : 1;
           if (case_mode)
-            printf("  %-15s %-7s %-6s %6d %10.3e %10.3e %4s %9.4f %9.4f %8.3f %8.1f %7.1f%s\n",
-                   label, kv ? "sve2" : "scalar", fu ? "fused" : "-", st.iter, R->R, R->red,
+            printf("  %-15s %-5s %-7s %-6s %6d %10.3e %10.3e %4s %9.4f %9.4f %8.3f %8.1f %7.1f%s\n",
+                   label, fmtname, kv ? "sve2" : "scalar", fu ? "fused" : "-", st.iter, R->R, R->red,
                    R->ok ? "yes" : "NO", R->tmin, R->tmed, 1e3 * R->tmin / per, 1e-6 * st.bytes / per,
                    1e-9 * st.bytes / R->tmin, st.breakdown ? "  (breakdown)" : "");
           else
-            printf("  %-3d %-15s %-7s %-6s %6d %10.3e %4s %9.4f %9.4f %8.3f %8.1f %7.1f%s\n",
-                   kr, label, kv ? "sve2" : "scalar", fu ? "fused" : "-", st.iter, R->relres,
+            printf("  %-3d %-15s %-5s %-7s %-6s %6d %10.3e %4s %9.4f %9.4f %8.3f %8.1f %7.1f%s\n",
+                   kr, label, fmtname, kv ? "sve2" : "scalar", fu ? "fused" : "-", st.iter, R->relres,
                    R->ok ? "yes" : "NO", R->tmin, R->tmed, 1e3 * R->tmin / per, 1e-6 * st.bytes / per,
                    1e-9 * st.bytes / R->tmin, st.breakdown ? "  (breakdown)" : "");
           if (csv) {
             if (f) {
-              fprintf(f, "%s,%d,%s,%s,%d,%s,%d,%.6e,%.6e,%.6e,%d,%.6e,%.6e,%.6e,%d,%d,%.6e\n", cname, n, label,
+              fprintf(f, "%s,%d,%s,%s,%d,%s,%d,%.6e,%.6e,%.6e,%d,%.6e,%.6e,%.6e,%d,%d,%.6e,%s,%d\n", cname, n, label,
                       kv ? "sve2" : "scalar", fu, jacobi ? "jacobi" : "nojacobi", st.iter, R->R, R->red,
-                      R->relres, R->ok, R->tmin, R->tmed, st.bytes, nt, kr, 1e3 * R->tmin / per);
+                      R->relres, R->ok, R->tmin, R->tmed, st.bytes, nt, kr, 1e3 * R->tmin / per,
+                      fmtname, fm ? sigma : 0);
             }
           }
         }
@@ -475,6 +525,7 @@ int main(int argc, char **argv)
       free_op32(&O32);
       free(W32.c); free(W32.r); free(W32.z); free(W32.p); free(W32.q); free(W32.w); free(W32.bh); free(W32.h);
     }
+    }   /* formats */
   }
 
   /* summary (per right-hand side): time relative to PCG_FP64 and PCG_FP32 with the same kernels
@@ -483,24 +534,26 @@ int main(int argc, char **argv)
     result *rs = res[kr];
     int m = nres[kr];
     if (case_mode)
-      printf("  --- time (tmin) relative to PCG_FP64 / PCG_FP32 with the same kernels and fusion,"
+      printf("  --- time (tmin) relative to PCG_FP64 / PCG_FP32 with the same format, kernels and fusion,"
              " and to unfused scalar PCG_FP64 ---\n");
     else
-      printf("  --- rhs %d: time (tmin) relative to PCG_FP64 / PCG_FP32 with the same kernels and"
+      printf("  --- rhs %d: time (tmin) relative to PCG_FP64 / PCG_FP32 with the same format, kernels and"
              " fusion, and to unfused scalar PCG_FP64 ---\n", kr);
     for (int i = 0; i < m; i++) {
       double r64 = NAN, r32 = NAN, rbase = NAN;
       for (int j = 0; j < m; j++) {
-        if (rs[j].sve != rs[i].sve || rs[j].fused != rs[i].fused) continue;
+        if (rs[j].sve != rs[i].sve || rs[j].fused != rs[i].fused || rs[j].fmt != rs[i].fmt) continue;
         if (!strcmp(rs[j].solver, "PCG_FP64")) r64 = rs[i].tmin / rs[j].tmin;
         if (!strcmp(rs[j].solver, "PCG_FP32")) r32 = rs[i].tmin / rs[j].tmin;
       }
       for (int j = 0; j < m; j++)
-        if (!strcmp(rs[j].solver, "PCG_FP64") && !rs[j].sve && !rs[j].fused) rbase = rs[i].tmin / rs[j].tmin;
-      printf("  %-15s %-7s %-6s  vs FP64 %6.3f   vs FP32 %6.3f   vs FP64 unfused scalar %6.3f\n",
-             rs[i].solver, rs[i].sve ? "sve2" : "scalar", rs[i].fused ? "fused" : "-", r64, r32, rbase);
+        if (!strcmp(rs[j].solver, "PCG_FP64") && !rs[j].sve && !rs[j].fused && !rs[j].fmt) rbase = rs[i].tmin / rs[j].tmin;
+      printf("  %-15s %-5s %-7s %-6s  vs FP64 %6.3f   vs FP32 %6.3f   vs FP64 CSR unfused scalar %6.3f\n",
+             rs[i].solver, rs[i].fmt ? "sell" : "csr", rs[i].sve ? "sve2" : "scalar",
+             rs[i].fused ? "fused" : "-", r64, r32, rbase);
     }
   }
+  
   if (f) fclose(f);
 
   free(ch);

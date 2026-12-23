@@ -291,6 +291,8 @@ void build_op64(const csr64 *A, const problem *P, op64 *O)
   O->val  = xalloc(sizeof(double) * (size_t)O->nnz);
   O->diag = xalloc(sizeof(double) * (size_t)n);
   O->invd = xalloc(sizeof(double) * (size_t)n);
+  O->fmt = FMT_CSR;  O->C = 0;  O->sigma = 1;  O->nchunks = 0;  O->nstored = O->nnz;
+  O->cp = NULL;  O->perm = NULL;
 #pragma omp parallel
   {
     int lo, hi;
@@ -335,6 +337,8 @@ void build_op32(const csr64 *A, const problem *P, int f16vals, op32 *O, double *
   O->val  = xalloc((f16vals ? sizeof(f16) : sizeof(float)) * (size_t)O->nnz);
   O->diag = xalloc(sizeof(float) * (size_t)n);
   O->invd = xalloc(sizeof(float) * (size_t)n);
+  O->fmt = FMT_CSR;  O->C = 0;  O->sigma = 1;  O->nchunks = 0;  O->nstored = O->nnz;
+  O->cp = NULL;  O->perm = NULL;
   float *vf = (float *)O->val;
   f16   *vh = (f16 *)O->val;
   int rs = P->is_mmatrix;
@@ -371,8 +375,152 @@ void build_op32(const csr64 *A, const problem *P, int f16vals, op32 *O, double *
   if (eps_inf) *eps_inf = eps;
 }
 
-void free_op64(op64 *O) { free(O->rp); free(O->ci); free(O->val); free(O->diag); free(O->invd); }
-void free_op32(op32 *O) { free(O->rp); free(O->ci); free(O->val); free(O->diag); free(O->invd); }
+void free_op64(op64 *O)
+{
+  free(O->rp); free(O->ci); free(O->val); free(O->diag); free(O->invd); free(O->cp); free(O->perm);
+}
+void free_op32(op32 *O)
+{
+  free(O->rp); free(O->ci); free(O->val); free(O->diag); free(O->invd); free(O->cp); free(O->perm);
+}
+
+/* ------------------------------------------------------------------ SELL-C-sigma */
+
+/*
+ * Layout shared by op32_to_sell and op64_to_sell (esize = bytes per stored value):
+ *  1. perm: within each window of sigma consecutive rows, rows sorted by decreasing number of
+ *     off-diagonal entries (stable, so sigma = 1 or equal lengths keep the original order).
+ *     iperm is its inverse. The operator becomes P A P^T: row i of the new operator is row
+ *     perm[i] of the old one, and a column index j becomes iperm[j].
+ *  2. chunk b holds rows b*C ... b*C+C-1 (the last chunk may be partial); its length is the
+ *     longest of its rows; cp[b+1] = cp[b] + C * length.
+ *  3. entry j of row r = b*C + s is stored at cp[b] + j*C + s. Padding (j >= length of the row,
+ *     or rows >= n in the last chunk) has value 0 and column index min(r, n-1), i.e. the row's
+ *     own index, so that the padded gather stays in a cache line the kernel reads anyway.
+ *  4. the chunks are filled in parallel with the partition of prange (whole chunks per
+ *     thread), so each thread first-touches the chunks its SpMV will read.
+ */
+static void sell_layout(int n, const int *rp, int C, int sigma, int **perm_out, int **iperm_out,
+                        int64_t **cp_out, int *nchunks_out)
+{
+  int *perm = malloc(sizeof(int) * (size_t)n), *iperm = malloc(sizeof(int) * (size_t)n);
+  for (int i = 0; i < n; i++) perm[i] = i;
+  if (sigma > 1) {
+    /* counting sort by length (descending) inside each window: stable */
+    int maxlen = 0;
+    for (int i = 0; i < n; i++) { int l = rp[i + 1] - rp[i]; if (l > maxlen) maxlen = l; }
+    int *cnt = malloc(sizeof(int) * (size_t)(maxlen + 2));
+    for (int w0 = 0; w0 < n; w0 += sigma) {
+      int w1 = w0 + sigma < n ? w0 + sigma : n;
+      for (int l = 0; l <= maxlen + 1; l++) cnt[l] = 0;
+      for (int i = w0; i < w1; i++) cnt[maxlen - (rp[i + 1] - rp[i]) + 1]++;
+      for (int l = 1; l <= maxlen + 1; l++) cnt[l] += cnt[l - 1];
+      for (int i = w0; i < w1; i++) perm[w0 + cnt[maxlen - (rp[i + 1] - rp[i])]++] = i;
+    }
+    free(cnt);
+  }
+  for (int i = 0; i < n; i++) iperm[perm[i]] = i;
+  int nchunks = (n + C - 1) / C;
+  int64_t *cp = xalloc(sizeof(int64_t) * ((size_t)nchunks + 1));
+  cp[0] = 0;
+  for (int b = 0; b < nchunks; b++) {
+    int len = 0;
+    for (int s = 0; s < C && b * C + s < n; s++) {
+      int r = perm[b * C + s], l = rp[r + 1] - rp[r];
+      if (l > len) len = l;
+    }
+    cp[b + 1] = cp[b] + (int64_t)C * len;
+  }
+  *perm_out = perm;  *iperm_out = iperm;  *cp_out = cp;  *nchunks_out = nchunks;
+}
+
+void op32_to_sell(op32 *O, int sigma)
+{
+  const int n = O->n, C = SELL_C32;
+  if (sigma < 1) sigma = 1;
+  int *perm, *iperm, nchunks;
+  int64_t *cp;
+  sell_layout(n, O->rp, C, sigma, &perm, &iperm, &cp, &nchunks);
+  const int64_t ns = cp[nchunks];
+  const int vh = O->vtype == VAL_F16;
+  int *ci = xalloc(sizeof(int) * (size_t)(ns > 0 ? ns : 1));
+  void *val = xalloc((vh ? sizeof(f16) : sizeof(float)) * (size_t)(ns > 0 ? ns : 1));
+  float *diag = xalloc(sizeof(float) * (size_t)n), *invd = xalloc(sizeof(float) * (size_t)n);
+  const float *vf = (const float *)O->val;  const f16 *vhs = (const f16 *)O->val;
+  float *nvf = (float *)val;  f16 *nvh = (f16 *)val;
+#pragma omp parallel
+  {
+    int lo, hi; prange(n, &lo, &hi);
+    for (int i = lo; i < hi; i++) { diag[i] = O->diag[perm[i]];  invd[i] = O->invd[perm[i]]; }
+    int b0 = lo / C, b1 = (hi + C - 1) / C;
+    if (lo >= hi) b1 = b0;
+    for (int b = b0; b < b1; b++) {
+      const int len = (int)((cp[b + 1] - cp[b]) / C);
+      for (int s = 0; s < C; s++) {
+        const int r = b * C + s;                         /* new row */
+        const int pad = r < n ? r : n - 1;
+        int k0 = 0, l = 0;
+        if (r < n) { k0 = O->rp[perm[r]];  l = O->rp[perm[r] + 1] - k0; }
+        for (int j = 0; j < len; j++) {
+          const int64_t q = cp[b] + (int64_t)j * C + s;
+          if (j < l) {
+            ci[q] = iperm[O->ci[k0 + j]];
+            if (vh) nvh[q] = vhs[k0 + j]; else nvf[q] = vf[k0 + j];
+          } else {
+            ci[q] = pad;
+            if (vh) nvh[q] = (f16)0.0f; else nvf[q] = 0.0f;
+          }
+        }
+      }
+    }
+  }
+  free(O->rp); free(O->ci); free(O->val); free(O->diag); free(O->invd);
+  O->rp = NULL;  O->ci = ci;  O->val = val;  O->diag = diag;  O->invd = invd;
+  O->fmt = FMT_SELL;  O->C = C;  O->sigma = sigma;  O->nchunks = nchunks;  O->nstored = ns;
+  O->cp = cp;
+  free(iperm);
+  if (sigma > 1) O->perm = perm; else { free(perm); O->perm = NULL; }
+}
+
+void op64_to_sell(op64 *O, int sigma)
+{
+  const int n = O->n, C = SELL_C64;
+  if (sigma < 1) sigma = 1;
+  int *perm, *iperm, nchunks;
+  int64_t *cp;
+  sell_layout(n, O->rp, C, sigma, &perm, &iperm, &cp, &nchunks);
+  const int64_t ns = cp[nchunks];
+  int *ci = xalloc(sizeof(int) * (size_t)(ns > 0 ? ns : 1));
+  double *val = xalloc(sizeof(double) * (size_t)(ns > 0 ? ns : 1));
+  double *diag = xalloc(sizeof(double) * (size_t)n), *invd = xalloc(sizeof(double) * (size_t)n);
+#pragma omp parallel
+  {
+    int lo, hi; prange(n, &lo, &hi);
+    for (int i = lo; i < hi; i++) { diag[i] = O->diag[perm[i]];  invd[i] = O->invd[perm[i]]; }
+    int b0 = lo / C, b1 = (hi + C - 1) / C;
+    if (lo >= hi) b1 = b0;
+    for (int b = b0; b < b1; b++) {
+      const int len = (int)((cp[b + 1] - cp[b]) / C);
+      for (int s = 0; s < C; s++) {
+        const int r = b * C + s;
+        const int pad = r < n ? r : n - 1;
+        int k0 = 0, l = 0;
+        if (r < n) { k0 = O->rp[perm[r]];  l = O->rp[perm[r] + 1] - k0; }
+        for (int j = 0; j < len; j++) {
+          const int64_t q = cp[b] + (int64_t)j * C + s;
+          if (j < l) { ci[q] = iperm[O->ci[k0 + j]];  val[q] = O->val[k0 + j]; }
+          else       { ci[q] = pad;                   val[q] = 0.0; }
+        }
+      }
+    }
+  }
+  free(O->rp); free(O->ci); free(O->val); free(O->diag); free(O->invd);
+  O->rp = NULL;  O->ci = ci;  O->val = val;  O->diag = diag;  O->invd = invd;
+  O->fmt = FMT_SELL;  O->C = C;  O->sigma = sigma;  O->nchunks = nchunks;  O->nstored = ns;
+  O->cp = cp;
+  free(iperm);
+  if (sigma > 1) O->perm = perm; else { free(perm); O->perm = NULL; }
+}
 
 /* x = x0 + D^{-1/2} ch, R = ||b - A x||_1 / s, relres = ||b - A x||_2 / ||b||_2 (FP64) */
 void final_check(const csr64 *A, const problem *P, const double *ch, double *R, double *relres)

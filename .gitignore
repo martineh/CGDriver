@@ -55,3 +55,6 @@ dkms.conf
 *.dwo
 
 build/*
+
+CG-reduced/output/*
+CG-reduced/pcg_lp

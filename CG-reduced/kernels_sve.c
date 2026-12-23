@@ -408,8 +408,359 @@ static void spmv32_h_h_g(const op32 *A, const f16 *xh, float *y, double *gamma)
   *gamma = sum_parts(part, nt);
 }
 
+
+/* ================================================================ FP32: SpMV in SELL-C-sigma */
+/* Chunks of C = SELL_C32 rows (one vector of 32-bit lanes; main checks svcntw() == SELL_C32).
+ * Lane s of a step holds the next stored entry of row b*C+s: contiguous loads of values and
+ * column indices, one gather of the operand, one multiply-add; two accumulators alternate to
+ * hide the latency of the multiply-add. No horizontal reduction: the C sums are the C results.
+ * Padding has value 0 and the row's own column index. Each thread owns whole chunks (prange).
+ * _h_h uses FMLALB (svmlalb_f32): FP16 values times FP16 operand accumulated in FP32, without
+ * conversion instructions (both are loaded into the bottom half of each 32-bit lane). */
+
+static void sell32_f32_f32(const op32 *A, const float *x, float *y)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const float *v = (const float *)A->val;
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+        a1 = svmla_f32_x(pt, a1, svld1_f32(pt, v + k + C),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k + C)));
+      }
+      if (k < k1) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svld1_f32(pr, x + r0);
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+    }
+  }
+}
+
+static void sell32_f32_f32_g(const op32 *A, const float *x, float *y, double *gamma)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const float *v = (const float *)A->val;
+  int nt = 1; double part[MAXTHREADS];
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    const int tid = omp_get_thread_num();
+    double g = 0.0;
+    svfloat32_t ga = svdup_f32(0.0f);
+    int cnt = 0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+        a1 = svmla_f32_x(pt, a1, svld1_f32(pt, v + k + C),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k + C)));
+      }
+      if (k < k1) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svld1_f32(pr, x + r0);
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+      ga = svmla_f32_m(pr, ga, xr, yv);
+      if (++cnt == 64) { g += svaddv_f32(pt, ga);  ga = svdup_f32(0.0f);  cnt = 0; }
+    }
+    g += svaddv_f32(pt, ga);
+    part[tid] = g;
+    if (tid == 0) nt = omp_get_num_threads();
+  }
+  *gamma = sum_parts(part, nt);
+}
+
+static void sell32_f32_h(const op32 *A, const f16 *xh, float *y)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const float *v = (const float *)A->val;
+  const uint16_t *xb = (const uint16_t *)xh;
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k)))));
+        a1 = svmla_f32_x(pt, a1, svld1_f32(pt, v + k + C),
+                         svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k + C)))));
+      }
+      if (k < k1) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k)))));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svcvt_f32_f16_x(pr, svreinterpret_f16_u32(svld1uh_u32(pr, xb + r0)));
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+    }
+  }
+}
+
+static void sell32_f32_h_g(const op32 *A, const f16 *xh, float *y, double *gamma)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const float *v = (const float *)A->val;
+  const uint16_t *xb = (const uint16_t *)xh;
+  int nt = 1; double part[MAXTHREADS];
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    const int tid = omp_get_thread_num();
+    double g = 0.0;
+    svfloat32_t ga = svdup_f32(0.0f);
+    int cnt = 0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k)))));
+        a1 = svmla_f32_x(pt, a1, svld1_f32(pt, v + k + C),
+                         svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k + C)))));
+      }
+      if (k < k1) {
+        a0 = svmla_f32_x(pt, a0, svld1_f32(pt, v + k),
+                         svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k)))));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svcvt_f32_f16_x(pr, svreinterpret_f16_u32(svld1uh_u32(pr, xb + r0)));
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+      ga = svmla_f32_m(pr, ga, xr, yv);
+      if (++cnt == 64) { g += svaddv_f32(pt, ga);  ga = svdup_f32(0.0f);  cnt = 0; }
+    }
+    g += svaddv_f32(pt, ga);
+    part[tid] = g;
+    if (tid == 0) nt = omp_get_num_threads();
+  }
+  *gamma = sum_parts(part, nt);
+}
+
+static void sell32_h_f32(const op32 *A, const float *x, float *y)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const uint16_t *vb = (const uint16_t *)A->val;
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f32_x(pt, a0, svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k))),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+        a1 = svmla_f32_x(pt, a1, svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k + C))),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k + C)));
+      }
+      if (k < k1) {
+        a0 = svmla_f32_x(pt, a0, svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k))),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svld1_f32(pr, x + r0);
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+    }
+  }
+}
+
+static void sell32_h_f32_g(const op32 *A, const float *x, float *y, double *gamma)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const uint16_t *vb = (const uint16_t *)A->val;
+  int nt = 1; double part[MAXTHREADS];
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    const int tid = omp_get_thread_num();
+    double g = 0.0;
+    svfloat32_t ga = svdup_f32(0.0f);
+    int cnt = 0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f32_x(pt, a0, svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k))),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+        a1 = svmla_f32_x(pt, a1, svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k + C))),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k + C)));
+      }
+      if (k < k1) {
+        a0 = svmla_f32_x(pt, a0, svcvt_f32_f16_x(pt, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k))),
+                         svld1_gather_s32index_f32(pt, x, svld1_s32(pt, ci + k)));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svld1_f32(pr, x + r0);
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+      ga = svmla_f32_m(pr, ga, xr, yv);
+      if (++cnt == 64) { g += svaddv_f32(pt, ga);  ga = svdup_f32(0.0f);  cnt = 0; }
+    }
+    g += svaddv_f32(pt, ga);
+    part[tid] = g;
+    if (tid == 0) nt = omp_get_num_threads();
+  }
+  *gamma = sum_parts(part, nt);
+}
+
+static void sell32_h_h(const op32 *A, const f16 *xh, float *y)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const uint16_t *vb = (const uint16_t *)A->val;
+  const uint16_t *xb = (const uint16_t *)xh;
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmlalb_f32(a0, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k)),
+                         svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k))));
+        a1 = svmlalb_f32(a1, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k + C)),
+                         svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k + C))));
+      }
+      if (k < k1) {
+        a0 = svmlalb_f32(a0, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k)),
+                         svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k))));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svcvt_f32_f16_x(pr, svreinterpret_f16_u32(svld1uh_u32(pr, xb + r0)));
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+    }
+  }
+}
+
+static void sell32_h_h_g(const op32 *A, const f16 *xh, float *y, double *gamma)
+{
+  const int n = A->n, C = SELL_C32;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const float *d = A->diag;
+  const uint16_t *vb = (const uint16_t *)A->val;
+  const uint16_t *xb = (const uint16_t *)xh;
+  int nt = 1; double part[MAXTHREADS];
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b32();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    const int tid = omp_get_thread_num();
+    double g = 0.0;
+    svfloat32_t ga = svdup_f32(0.0f);
+    int cnt = 0;
+    for (int b = b0; b < b1; b++) {
+      svfloat32_t a0 = svdup_f32(0.0f), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmlalb_f32(a0, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k)),
+                         svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k))));
+        a1 = svmlalb_f32(a1, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k + C)),
+                         svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k + C))));
+      }
+      if (k < k1) {
+        a0 = svmlalb_f32(a0, svreinterpret_f16_u32(svld1uh_u32(pt, vb + k)),
+                         svreinterpret_f16_u32(svld1uh_gather_s32index_u32(pt, xb, svld1_s32(pt, ci + k))));
+      }
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b32_s32(r0, n);
+      const svfloat32_t xr = svcvt_f32_f16_x(pr, svreinterpret_f16_u32(svld1uh_u32(pr, xb + r0)));
+      const svfloat32_t yv = svmla_f32_x(pr, svadd_f32_x(pt, a0, a1), svld1_f32(pr, d + r0), xr);
+      svst1_f32(pr, y + r0, yv);
+      ga = svmla_f32_m(pr, ga, xr, yv);
+      if (++cnt == 64) { g += svaddv_f32(pt, ga);  ga = svdup_f32(0.0f);  cnt = 0; }
+    }
+    g += svaddv_f32(pt, ga);
+    part[tid] = g;
+    if (tid == 0) nt = omp_get_num_threads();
+  }
+  *gamma = sum_parts(part, nt);
+}
+
+static void sell32(const op32 *A, const float *x, const f16 *xh, float *y, double *gamma)
+{
+  const int vh = A->vtype == VAL_F16;
+  if (!xh) {
+    if (!vh) { if (gamma) sell32_f32_f32_g(A, x, y, gamma);  else sell32_f32_f32(A, x, y); }
+    else     { if (gamma) sell32_h_f32_g(A, x, y, gamma);    else sell32_h_f32(A, x, y); }
+  } else {
+    if (!vh) { if (gamma) sell32_f32_h_g(A, xh, y, gamma);   else sell32_f32_h(A, xh, y); }
+    else     { if (gamma) sell32_h_h_g(A, xh, y, gamma);     else sell32_h_h(A, xh, y); }
+  }
+}
+
 static void spmv32(const op32 *A, const float *x, const f16 *xh, float *y, double *gamma)
 {
+  if (A->fmt == FMT_SELL) { sell32(A, x, xh, y, gamma); return; }
   const int vh = A->vtype == VAL_F16;
   if (!xh) {
     if (!vh) { if (gamma) spmv32_f32_f32_g(A, x, y, gamma);  else spmv32_f32_f32(A, x, y); }
@@ -974,8 +1325,84 @@ static void spmv64_f64_g(const op64 *A, const double *x, double *y, double *gamm
   *gamma = sum_parts(part, nt);
 }
 
+/* ================================================================ FP64: SpMV in SELL-C-sigma */
+/* As sell32 with C = SELL_C64 (main checks svcntd() == SELL_C64); 32-bit column indices are
+ * sign-extended into 64-bit lanes (ld1sw) for the gather. */
+static void sell64_f64(const op64 *A, const double *x, double *y)
+{
+  const int n = A->n, C = SELL_C64;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const double *v = A->val, *d = A->diag;
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b64();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    for (int b = b0; b < b1; b++) {
+      svfloat64_t a0 = svdup_f64(0.0), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f64_x(pt, a0, svld1_f64(pt, v + k), svld1_gather_s64index_f64(pt, x, svld1sw_s64(pt, ci + k)));
+        a1 = svmla_f64_x(pt, a1, svld1_f64(pt, v + k + C), svld1_gather_s64index_f64(pt, x, svld1sw_s64(pt, ci + k + C)));
+      }
+      if (k < k1)
+        a0 = svmla_f64_x(pt, a0, svld1_f64(pt, v + k), svld1_gather_s64index_f64(pt, x, svld1sw_s64(pt, ci + k)));
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b64_s32(r0, n);
+      const svfloat64_t xr = svld1_f64(pr, x + r0);
+      const svfloat64_t yv = svmla_f64_x(pr, svadd_f64_x(pt, a0, a1), svld1_f64(pr, d + r0), xr);
+      svst1_f64(pr, y + r0, yv);
+    }
+  }
+}
+
+static void sell64_f64_g(const op64 *A, const double *x, double *y, double *gamma)
+{
+  const int n = A->n, C = SELL_C64;
+  const int *ci = A->ci;
+  const int64_t *cp = A->cp;
+  const double *v = A->val, *d = A->diag;
+  int nt = 1; double part[MAXTHREADS];
+#pragma omp parallel
+  {
+    const svbool_t pt = svptrue_b64();
+    int lo, hi; prange(n, &lo, &hi);
+    const int b0 = lo / C, b1 = lo < hi ? (hi + C - 1) / C : b0;
+    const int tid = omp_get_thread_num();
+    svfloat64_t ga = svdup_f64(0.0);
+    for (int b = b0; b < b1; b++) {
+      svfloat64_t a0 = svdup_f64(0.0), a1 = a0;
+      int64_t k = cp[b];
+      const int64_t k1 = cp[b + 1];
+      for (; k + 2 * C <= k1; k += 2 * C) {
+        a0 = svmla_f64_x(pt, a0, svld1_f64(pt, v + k), svld1_gather_s64index_f64(pt, x, svld1sw_s64(pt, ci + k)));
+        a1 = svmla_f64_x(pt, a1, svld1_f64(pt, v + k + C), svld1_gather_s64index_f64(pt, x, svld1sw_s64(pt, ci + k + C)));
+      }
+      if (k < k1)
+        a0 = svmla_f64_x(pt, a0, svld1_f64(pt, v + k), svld1_gather_s64index_f64(pt, x, svld1sw_s64(pt, ci + k)));
+      const int r0 = b * C;
+      const svbool_t pr = svwhilelt_b64_s32(r0, n);
+      const svfloat64_t xr = svld1_f64(pr, x + r0);
+      const svfloat64_t yv = svmla_f64_x(pr, svadd_f64_x(pt, a0, a1), svld1_f64(pr, d + r0), xr);
+      svst1_f64(pr, y + r0, yv);
+      ga = svmla_f64_m(pr, ga, xr, yv);
+    }
+    part[tid] = svaddv_f64(pt, ga);
+    if (tid == 0) nt = omp_get_num_threads();
+  }
+  *gamma = sum_parts(part, nt);
+}
+
+static void sell64(const op64 *A, const double *x, double *y, double *gamma)
+{
+  if (gamma) sell64_f64_g(A, x, y, gamma); else sell64_f64(A, x, y);
+}
+
 static void spmv64(const op64 *A, const double *x, double *y, double *gamma)
 {
+  if (A->fmt == FMT_SELL) { sell64(A, x, y, gamma); return; }
   if (gamma) spmv64_f64_g(A, x, y, gamma); else spmv64_f64(A, x, y);
 }
 

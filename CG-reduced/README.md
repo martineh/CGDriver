@@ -26,7 +26,9 @@ If the matrix is not an M-matrix, the 16-bit solvers fall back to the diagonal c
 
 The scalar kernels are compiled with `-fno-tree-vectorize` in both builds, so the scalar results are really scalar.
 
-The SVE2 kernels are vector-length agnostic. The program prints the vector length it runs with, which should be 512 bits on the target.
+The CSR SVE2 kernels are vector-length agnostic. The program prints the vector length it runs with, which should be 512 bits on the target.
+
+**`VLEN` (SELL-C-σ).** The SELL chunk height is fixed at compile time from the vector length of the target: `make VLEN=512` (default) gives C = 16 rows per chunk for the FP32/FP16 family and C = 8 for FP64, so one chunk column is exactly one SVE vector. On a 256-bit machine, build with `make VLEN=256` (C = 8 and 4); on a 128-bit one, `VLEN=128`. Changing `VLEN` triggers a full rebuild. If the machine's vector length differs from `VLEN`, the program prints a warning and skips the SVE2 SELL runs (the scalar SELL kernels and all CSR kernels still run).
 
 ## Run
 
@@ -43,8 +45,10 @@ OMP_NUM_THREADS=64 OMP_PROC_BIND=close OMP_PLACES=cores ./pcg_lp --case 2      #
   - `--reps N`: timed repetitions after one warm-up run (default 5). The output gives the minimum and the median.
   - `--margin m`: stop at m × threshold (default 0.5).
   - `--maxit N`, `--zero-x0`.
+  - `--format csr|sell|both`: storage of the off-diagonal part (default `csr`). With `sell`, the operator built for each solver is converted to SELL-C-σ before the solves.
+  - `--sigma S`: SELL sorting window (default 1, no sorting). With S > 1 the rows are sorted by decreasing length inside each window of S rows; the operator becomes P A Pᵀ, and b, the stopping weights and the solution are permuted outside the timed region. For the 7-point stencils σ = 1 is enough (padding < 1 %); σ helps on matrices with irregular rows.
   - `--nojacobi`: skip the Jacobi step. After scaling, the diagonal is 1 for FP64/FP32 and 1 + O(u16) for the 16-bit operator.
-  - `--csv file`: append one line per configuration, with the columns `case, n, solver, kernels, fused, jacobi, iter, R, R/R0, relres2, ok, tmin, tmed, bytes, threads`.
+  - `--csv file`: one line per configuration, with the columns `case, n, solver, kernels, fused, jacobi, iter, R, R/R0, relres2, ok, tmin, tmed, bytes, threads, rhs, ms/iter, format, sigma` (sigma = 0 for CSR).
 - **Threads.** Use enough threads to saturate memory bandwidth, and pin them. All kernels and the first-touch initialization use the same static partition (`util.c`), so each thread works on memory it touched first. For runs on one NUMA node, bind with `numactl --cpunodebind=0 --membind=0`.
 
 ## What is computed and timed
@@ -80,14 +84,14 @@ The bytes model counts each vector element read or written once per pass. The Sp
 - the operand, **read once**;
 - the result.
 
-This is the compulsory traffic; the real traffic of the gather can be larger.
+This is the compulsory traffic; the real traffic of the gather can be larger. For SELL, values and indices count every stored entry, padding included (`nstored`), and the row pointers are replaced by one 8-byte offset per chunk. The setup line reports C, σ and the padding.
 
 Comparing `GB/s` with a STREAM triad measurement shows how close each solver is to the bandwidth limit.
 
 The summary gives each time relative to:
-- PCG_FP64 with the same kernels and fusion;
-- PCG_FP32 with the same kernels and fusion;
-- unfused scalar PCG_FP64.
+- PCG_FP64 with the same format, kernels and fusion;
+- PCG_FP32 with the same format, kernels and fusion;
+- unfused scalar PCG_FP64 in CSR.
 
 ## Implementation notes
 
@@ -119,13 +123,19 @@ The summary gives each time relative to:
 
   Passing 0/1 flags to a `static inline` worker is not enough. GCC outlines the OpenMP parallel region before inlining, so the flags reach the loops as run-time values. With `nm kernels_*.o | grep _omp_fn`, the 24 parallel bodies of the earlier version become 60, one per variant.
 
+### SELL-C-σ
+
+- **Layout** (`setup.c`, `sell_layout`, `op32_to_sell`, `op64_to_sell`). As in the attached `sellp.c`, rows are grouped in chunks of C consecutive rows, each chunk is padded to its longest row and stored column-major: entry j of row r = b·C + s is at `cp[b] + j·C + s`. Only the off-diagonal entries go to SELL; the diagonal stays in its own vector, as in CSR. Padding has value 0 and the row's own index as column, so the gather stays in bounds and touches a line already in cache. Chunk offsets are `int64_t`, so matrices with more than 2³¹ stored entries work.
+- **Kernels.** The SVE2 kernels load one chunk column per instruction (`svld1` for values and indices, one gather for x) and accumulate the C rows in one vector, with no horizontal reductions; the last, partial chunk uses a `whilelt` predicate. The four FP32-family variants (FP32/FP16 values × FP32/FP16 operand) and FP64 mirror the CSR ones, including `svmlalb_f32` for FP16×FP16 and the γ = pᵀq fusion. The scalar kernels have the same structure with a C-wide accumulator array.
+- **Partition.** The static partition (`prange`) is in blocks of max(C, 16) rows, so each thread owns whole chunks, and the conversion fills them by first touch with the same partition as the solves.
+
 ## Files
 
 | File | Contents |
 |---|---|
-| `pcg_lp.h` | types, kernel tables, prototypes |
+| `pcg_lp.h` | types, kernel tables, prototypes, `SELL_VLEN`/C |
 | `main.c` | driver, timing, output |
-| `setup.c` | MatrixMarket input, scaling, OpenFOAM threshold, stored operators, final check |
+| `setup.c` | MatrixMarket input, scaling, OpenFOAM threshold, stored operators, CSR → SELL-C-σ conversion, final check |
 | `solvers.c` | `pcg32` (FP32 family: unfused/fused × p/p16) and `pcg64` |
 | `kernels_scalar.c`, `kernels_sve.c` | kernels with identical interfaces |
 | `util.c` | aligned allocation, static partition, timer |
@@ -135,6 +145,8 @@ The summary gives each time relative to:
 On a synthetic 216,000-cell pure-Neumann Laplacian with one reference cell (3DCavity tolerances):
 - `x86 scalar` and `aarch64 SVE2 under QEMU (512 bits)` give 59 iterations and R = 2.32e-2 for every solver, unfused and fused, identical to the Octave bundle;
 - the same holds with `--nojacobi`;
-- a general SPD matrix triggers the fallback (`U16C`).
+- a general SPD matrix triggers the fallback (`U16C`);
+- SELL (scalar on x86, SVE2 at 512 bits under QEMU) gives the same iterations and residuals as CSR for every solver, unfused and fused, with σ = 1 and σ = 64 (padding 0.7 % on the 7-point case; 52 % → 10 % with σ = 64 on the irregular SPD matrix);
+- a 256-bit run of a `VLEN=512` build skips the SVE2 SELL kernels with a warning.
 
 These programs have not yet been timed on real hardware.

@@ -11,8 +11,17 @@
  * with scalar kernels (kernels_scalar.c) or Arm SVE2 kernels (kernels_sve.c, vector-length
  * agnostic; 512 bits on the target).
  *
- * Storage: CSR of the off-diagonal entries (int32 row pointers and column indices) plus a
- * separate diagonal vector, for all solvers.
+ * Storage of the off-diagonal entries, plus a separate diagonal vector, for all solvers:
+ *   CSR         int32 row pointers and column indices
+ *   SELL-C-sigma rows grouped in chunks of C consecutive rows, each chunk padded to its longest
+ *               row and stored column by column (C values of the j-th entry of every row, then
+ *               the (j+1)-th, ...), so that one vector instruction processes one entry of C rows.
+ *               C = vector length / element size, fixed at compile time from VLEN (Makefile):
+ *               SELL_C32 = VLEN/32 for the FP32 family, SELL_C64 = VLEN/64 for FP64. Within
+ *               windows of sigma rows, rows are sorted by decreasing length (sigma = 1: no
+ *               sorting); the sorting is applied as a symmetric permutation P A P^T, so the
+ *               solvers work in the permuted numbering and only the right-hand side, the weights
+ *               and the solution are permuted, once per solve, outside the timed region.
  */
 #ifndef PCG_LP_H
 #define PCG_LP_H
@@ -21,6 +30,17 @@
 #include <stddef.h>
 
 typedef _Float16 f16;
+
+/* ------------------------------------------------------------------ SELL-C-sigma */
+#ifndef SELL_VLEN
+#define SELL_VLEN 512                 /* vector length in bits (Makefile: VLEN=...) */
+#endif
+#define SELL_C32 (SELL_VLEN / 32)     /* rows per chunk, FP32 family */
+#define SELL_C64 (SELL_VLEN / 64)     /* rows per chunk, FP64 solver */
+/* block of the static partition (util.c): a multiple of both chunk sizes and of 16 elements */
+#define PART_BLOCK (SELL_C32 > 16 ? SELL_C32 : 16)
+
+enum { FMT_CSR = 0, FMT_SELL = 1 };
 
 /* ------------------------------------------------------------------ matrices */
 
@@ -45,6 +65,14 @@ typedef struct {
   void   *val;     /* float* or f16* */
   float  *diag;
   float  *invd;    /* 1/diag (Jacobi), FP32 */
+  /* storage format; for SELL, rp is NULL and ci/val hold the chunks (see the header comment) */
+  int      fmt;      /* FMT_CSR or FMT_SELL */
+  int      C;        /* SELL: rows per chunk (SELL_C32) */
+  int      sigma;    /* SELL: sorting window (1 = no sorting) */
+  int      nchunks;  /* SELL: ceil(n / C) */
+  int64_t  nstored;  /* stored off-diagonal entries (SELL: including padding) */
+  int64_t *cp;       /* SELL: nchunks+1 offsets of the chunks in ci/val (elements) */
+  int     *perm;     /* SELL with sigma > 1: perm[new row] = original row; NULL otherwise */
 } op32;
 
 /* Stored operator of the FP64 solver */
@@ -56,6 +84,10 @@ typedef struct {
   double *val;
   double *diag;
   double *invd;
+  int      fmt, C, sigma, nchunks;   /* as in op32, with C = SELL_C64 */
+  int64_t  nstored;
+  int64_t *cp;
+  int     *perm;
 } op64;
 
 /* ------------------------------------------------------------------ problem */
@@ -173,6 +205,10 @@ void    setup_problem(const csr64 *A, const char *rhs, const char *x0, double to
                       problem *P);
 void    build_op64(const csr64 *A, const problem *P, op64 *O);
 void    build_op32(const csr64 *A, const problem *P, int f16vals, op32 *O, double *eps_inf);
+/* convert a CSR operator built by build_op32/build_op64 to SELL-C-sigma in place (the diagonal,
+ * 1/diagonal and column indices are permuted when sigma > 1) */
+void    op32_to_sell(op32 *O, int sigma);
+void    op64_to_sell(op64 *O, int sigma);
 void    free_op64(op64 *O);
 void    free_op32(op32 *O);
 void    final_check(const csr64 *A, const problem *P, const double *ch, double *R, double *relres);
@@ -188,7 +224,8 @@ void    setup_problem_rhs(const csr64 *A, const problem *Pm, const double *b, do
 /* ------------------------------------------------------------------ utilities (util.c) */
 
 void  *xalloc(size_t bytes);                               /* 64-byte aligned, aborts on failure */
-void   prange(int n, int *lo, int *hi);                    /* static partition of [0,n) for the calling thread */
+void   prange(int n, int *lo, int *hi);                    /* static partition of [0,n) for the calling thread,
+                                                             in blocks of PART_BLOCK elements */
 double wtime(void);
 
 /* Stopping norm of the solvers. 0 (default): nu = sum w_i |r_i| (L1 norm of the residual of the

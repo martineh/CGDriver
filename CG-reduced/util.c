@@ -12,15 +12,17 @@ void *xalloc(size_t bytes)
   return p;
 }
 
-/* Partition of [0,n) among the threads of the current team, in blocks of 16 elements
- * (64 bytes of FP32), identical in every kernel and in the first-touch initialization, so
- * that each thread always works on the memory pages it touched first (NUMA locality). */
+/* Partition of [0,n) among the threads of the current team, in blocks of PART_BLOCK elements
+ * (16, or the SELL chunk size if larger), identical in every kernel and in the first-touch
+ * initialization, so that each thread always works on the memory pages it touched first (NUMA
+ * locality). Since PART_BLOCK is a multiple of SELL_C32 and SELL_C64, every thread's range is
+ * also a whole number of SELL chunks (the last one may be partial). */
 void prange(int n, int *lo, int *hi)
 {
   int nt = omp_get_num_threads(), t = omp_get_thread_num();
-  long nb = (n + 15) / 16;
+  long nb = (n + PART_BLOCK - 1) / PART_BLOCK;
   long b0 = nb * t / nt, b1 = nb * (t + 1) / nt;
-  long l = 16 * b0, h = 16 * b1;
+  long l = (long)PART_BLOCK * b0, h = (long)PART_BLOCK * b1;
   if (l > n) l = n;
   if (h > n) h = n;
   *lo = (int)l;  *hi = (int)h;
